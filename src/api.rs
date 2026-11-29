@@ -1,0 +1,335 @@
+use crate::notes::{self, NoteDocument, NoteError, NoteMeta};
+use crate::settings::{PublicSettings, Settings, SettingsStore, SettingsUpdate};
+use axum::Json;
+use axum::extract::{Path as AxumPath, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, put};
+use axum::Router;
+use serde::Serialize;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::sync::RwLock;
+
+/// Shared application state injected into Axum handlers.
+#[derive(Clone)]
+pub struct AppState {
+    pub settings: Arc<RwLock<Settings>>,
+    pub settings_store: Arc<SettingsStore>,
+}
+
+impl AppState {
+    /// Initialize state by loading settings from `<data_dir>/config.json`.
+    pub fn from_data_dir(data_dir: impl AsRef<std::path::Path>) -> anyhow::Result<Self> {
+        let store = SettingsStore::new(data_dir);
+        let settings = store.load()?;
+        Ok(Self {
+            settings: Arc::new(RwLock::new(settings)),
+            settings_store: Arc::new(store),
+        })
+    }
+}
+
+/// Build the Axum API router.
+pub fn build_router(state: AppState) -> Router {
+    Router::new()
+        .route("/api/health", get(health))
+        .route("/api/notes", get(list_notes_handler))
+        .route("/api/notes/{*id}", get(read_note_handler))
+        .route("/api/settings", get(get_settings).put(put_settings))
+        .route("/api/settings/", put(put_settings))
+        .with_state(state)
+}
+
+#[derive(Serialize)]
+struct ErrorBody {
+    error: String,
+}
+
+/// Structured HTTP error response helper.
+struct ApiError {
+    status: StatusCode,
+    message: String,
+}
+
+impl ApiError {
+    fn bad_request(msg: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            message: msg.into(),
+        }
+    }
+
+    fn not_found(msg: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::NOT_FOUND,
+            message: msg.into(),
+        }
+    }
+
+    fn internal(msg: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: msg.into(),
+        }
+    }
+}
+
+impl From<NoteError> for ApiError {
+    fn from(err: NoteError) -> Self {
+        match err {
+            NoteError::InvalidPath(msg) => ApiError::bad_request(msg),
+            NoteError::NotFound(msg) => ApiError::not_found(msg),
+            NoteError::Internal(err) => ApiError::internal(err.to_string()),
+        }
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (
+            self.status,
+            Json(ErrorBody {
+                error: self.message,
+            }),
+        )
+            .into_response()
+    }
+}
+
+#[derive(Serialize)]
+struct HealthResponse {
+    status: &'static str,
+}
+
+async fn health() -> Json<HealthResponse> {
+    Json(HealthResponse { status: "ok" })
+}
+
+#[derive(Serialize)]
+struct NotesListResponse {
+    configured: bool,
+    notes: Vec<NoteMeta>,
+}
+
+async fn list_notes_handler(State(state): State<AppState>) -> Result<Json<NotesListResponse>, ApiError> {
+    let notes_dir = state.settings.read().await.notes_dir.clone();
+    let Some(dir) = notes_dir else {
+        return Ok(Json(NotesListResponse {
+            configured: false,
+            notes: Vec::new(),
+        }));
+    };
+
+    let notes = tokio::task::spawn_blocking(move || notes::list_notes(PathBuf::from(dir).as_path()))
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))??;
+
+    Ok(Json(NotesListResponse {
+        configured: true,
+        notes,
+    }))
+}
+
+async fn read_note_handler(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<NoteDocument>, ApiError> {
+    let notes_dir = state
+        .settings
+        .read()
+        .await
+        .notes_dir
+        .clone()
+        .ok_or_else(|| ApiError::bad_request("notes_dir is not configured in settings"))?;
+
+    let doc = tokio::task::spawn_blocking(move || {
+        notes::read_note(PathBuf::from(notes_dir).as_path(), &id)
+    })
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))??;
+
+    Ok(Json(doc))
+}
+
+async fn get_settings(State(state): State<AppState>) -> Json<PublicSettings> {
+    let guard = state.settings.read().await;
+    Json(guard.to_public())
+}
+
+async fn put_settings(
+    State(state): State<AppState>,
+    Json(update): Json<SettingsUpdate>,
+) -> Result<Json<PublicSettings>, ApiError> {
+    if let Some(ref raw_dir) = update.notes_dir {
+        let trimmed = raw_dir.trim();
+        if !trimmed.is_empty() {
+            let path = PathBuf::from(trimmed);
+            tokio::task::spawn_blocking(move || notes::validate_notes_dir(&path))
+                .await
+                .map_err(|e| ApiError::internal(e.to_string()))??;
+        }
+    }
+
+    let mut guard = state.settings.write().await;
+    let mut next = guard.clone();
+    next.apply_update(update);
+    state
+        .settings_store
+        .save(&next)
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    *guard = next;
+    Ok(Json(guard.to_public()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "marginalia-api-{}-{}",
+            name,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    async fn spawn_test_server(data_dir: &std::path::Path) -> String {
+        let state = AppState::from_data_dir(data_dir).unwrap();
+        let router = build_router(state);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn settings_and_notes_endpoints_work_over_http() {
+        let base = temp_dir("m1-http");
+        let data_dir = base.join("data");
+        let vault_dir = base.join("vault");
+        let outside_file = base.join("outside.md");
+        std::fs::create_dir_all(vault_dir.join("sub")).unwrap();
+        std::fs::write(&outside_file, "# Outside\nSecret").unwrap();
+        std::fs::write(vault_dir.join("sub/hello.md"), "# Hello\nWorld").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside_file, vault_dir.join("link.md")).unwrap();
+
+        let url = spawn_test_server(&data_dir).await;
+        let client = reqwest::Client::new();
+
+        // Health
+        let res = client.get(format!("{url}/api/health")).send().await.unwrap();
+        assert_eq!(res.status(), 200);
+
+        // Unconfigured notes returns configured: false
+        let res = client.get(format!("{url}/api/notes")).send().await.unwrap();
+        assert_eq!(res.status(), 200);
+        let body: serde_json::Value = res.json().await.unwrap();
+        assert_eq!(body["configured"], false);
+
+        // Configure vault + separate chat & embedding keys
+        let res = client
+            .put(format!("{url}/api/settings"))
+            .json(&serde_json::json!({
+                "notes_dir": vault_dir.to_string_lossy(),
+                "chat": {
+                    "provider": "openai_compatible",
+                    "base_url": "https://api.openai.com/v1",
+                    "model": "gpt-4o-mini",
+                    "api_key": "chat-key-never-expose"
+                },
+                "embedding": {
+                    "provider": "openai_compatible",
+                    "base_url": "https://embed.example/v1",
+                    "model": "text-embedding-3-small",
+                    "api_key": "embed-key-never-expose"
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        let settings_text = res.text().await.unwrap();
+        assert!(!settings_text.contains("chat-key-never-expose"));
+        assert!(!settings_text.contains("embed-key-never-expose"));
+
+        // GET /api/settings never leaks keys
+        let get_res = client
+            .get(format!("{url}/api/settings"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(!get_res.contains("chat-key-never-expose"));
+        assert!(!get_res.contains("embed-key-never-expose"));
+
+        // List notes
+        let list_json: serde_json::Value = client
+            .get(format!("{url}/api/notes"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(list_json["configured"], true);
+        assert_eq!(list_json["notes"].as_array().unwrap().len(), 1);
+        assert_eq!(list_json["notes"][0]["id"], "sub/hello.md");
+
+        // Read valid nested note
+        let doc_res = client
+            .get(format!("{url}/api/notes/sub/hello.md"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(doc_res.status(), 200);
+        let doc_json: serde_json::Value = doc_res.json().await.unwrap();
+        assert_eq!(doc_json["title"], "Hello");
+
+        // Reject non-.md, hidden, traversal, and symlink
+        let non_md = client
+            .get(format!("{url}/api/notes/plain.txt"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(non_md.status(), 400);
+
+        let hidden = client
+            .get(format!("{url}/api/notes/.git/ignored.md"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(hidden.status(), 400);
+
+        let trav = client
+            .get(format!("{url}/api/notes/sub/%2e%2e/%2e%2e/outside.md"))
+            .send()
+            .await
+            .unwrap();
+        assert!(trav.status() == 400 || trav.status() == 404);
+        assert!(!trav.text().await.unwrap().contains("Secret"));
+
+        #[cfg(unix)]
+        {
+            let sym = client
+                .get(format!("{url}/api/notes/link.md"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(sym.status(), 400);
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
