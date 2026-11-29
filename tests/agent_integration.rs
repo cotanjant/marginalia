@@ -181,6 +181,7 @@ async fn end_to_end_rag_sse_and_citations() {
                     id: "tc_1".to_string(),
                     name: "search_notes".to_string(),
                     arguments: json!({ "query": "pinning" }),
+                    extra_content: None,
                 }),
                 StreamChunk::Done,
             ]
@@ -193,6 +194,7 @@ async fn end_to_end_rag_sse_and_citations() {
                     id: "tc_2".to_string(),
                     name: "read_note".to_string(),
                     arguments: json!({ "id": "rust/async.md" }),
+                    extra_content: None,
                 }),
                 StreamChunk::Done,
             ]
@@ -258,16 +260,19 @@ async fn enforces_max_5_tool_calls_budget() {
                     id: "c1".into(),
                     name: "search_notes".into(),
                     arguments: json!({"query": "alpha"}),
+                    extra_content: None,
                 }),
                 StreamChunk::ToolCall(ToolCall {
                     id: "c2".into(),
                     name: "search_notes".into(),
                     arguments: json!({"query": "alpha"}),
+                    extra_content: None,
                 }),
                 StreamChunk::ToolCall(ToolCall {
                     id: "c3".into(),
                     name: "read_note".into(),
                     arguments: json!({"id": "note.md"}),
+                    extra_content: None,
                 }),
                 StreamChunk::Done,
             ]
@@ -280,16 +285,19 @@ async fn enforces_max_5_tool_calls_budget() {
                     id: "c4".into(),
                     name: "read_note".into(),
                     arguments: json!({"id": "note.md"}),
+                    extra_content: None,
                 }),
                 StreamChunk::ToolCall(ToolCall {
                     id: "c5".into(),
                     name: "read_note".into(),
                     arguments: json!({"id": "note.md"}),
+                    extra_content: None,
                 }),
                 StreamChunk::ToolCall(ToolCall {
                     id: "c6_over_budget".into(),
                     name: "read_note".into(),
                     arguments: json!({"id": "note.md"}),
+                    extra_content: None,
                 }),
                 StreamChunk::Done,
             ]
@@ -349,16 +357,19 @@ async fn agent_read_note_blocks_traversal_symlinks_and_escapes_prompt_injection(
                     id: "t1".into(),
                     name: "read_note".into(),
                     arguments: json!({"id": "../outside.md"}),
+                    extra_content: None,
                 }),
                 StreamChunk::ToolCall(ToolCall {
                     id: "t2".into(),
                     name: "read_note".into(),
                     arguments: json!({"id": "escape.md"}),
+                    extra_content: None,
                 }),
                 StreamChunk::ToolCall(ToolCall {
                     id: "t3".into(),
                     name: "read_note".into(),
                     arguments: json!({"id": "injected.md"}),
+                    extra_content: None,
                 }),
                 StreamChunk::Done,
             ]

@@ -24,6 +24,9 @@ pub struct ToolCall {
     pub id: String,
     pub name: String,
     pub arguments: Value,
+    /// Preserves provider-specific metadata (e.g. Gemini `extra_content.google.thought_signature`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_content: Option<Value>,
 }
 
 /// Normalized chat message shared across providers and mocks.
@@ -246,17 +249,11 @@ struct PendingToolCall {
     id: String,
     name: String,
     args_json: String,
+    extra_content: Option<Value>,
 }
 
-async fn stream_openai(
-    http: &reqwest::Client,
-    config: &ChatProviderConfig,
-    base: &str,
-    messages: &[Message],
-    tools: &[ToolDef],
-) -> Result<LlmStream> {
-    let url = format!("{base}/chat/completions");
-    let mapped_msgs: Vec<Value> = messages
+fn build_openai_messages(messages: &[Message]) -> Vec<Value> {
+    messages
         .iter()
         .map(|m| match m.role {
             Role::System => json!({ "role": "system", "content": m.content }),
@@ -269,14 +266,18 @@ async fn stream_openai(
                         .tool_calls
                         .iter()
                         .map(|tc| {
-                            json!({
+                            let mut obj = json!({
                                 "id": tc.id,
                                 "type": "function",
                                 "function": {
                                     "name": tc.name,
                                     "arguments": serde_json::to_string(&tc.arguments).unwrap_or_else(|_| "{}".to_string()),
                                 }
-                            })
+                            });
+                            if let Some(ref ec) = tc.extra_content {
+                                obj["extra_content"] = ec.clone();
+                            }
+                            obj
                         })
                         .collect();
                     let content_val = if m.content.is_empty() {
@@ -297,7 +298,18 @@ async fn stream_openai(
                 "content": m.content,
             }),
         })
-        .collect();
+        .collect()
+}
+
+async fn stream_openai(
+    http: &reqwest::Client,
+    config: &ChatProviderConfig,
+    base: &str,
+    messages: &[Message],
+    tools: &[ToolDef],
+) -> Result<LlmStream> {
+    let url = format!("{base}/chat/completions");
+    let mapped_msgs = build_openai_messages(messages);
 
     let mut body = json!({
         "model": config.model,
@@ -430,6 +442,11 @@ async fn process_openai_line(
                 if let Some(id) = tc.get("id").and_then(|i| i.as_str()) {
                     entry.id = id.to_string();
                 }
+                if let Some(ec) = tc.get("extra_content") {
+                    if !ec.is_null() {
+                        entry.extra_content = Some(ec.clone());
+                    }
+                }
                 if let Some(func) = tc.get("function") {
                     if let Some(name) = func.get("name").and_then(|n| n.as_str()) {
                         entry.name.push_str(name);
@@ -469,6 +486,7 @@ async fn flush_pending_tools(
                 id,
                 name: tc.name,
                 arguments,
+                extra_content: tc.extra_content,
             })))
             .await;
     }
@@ -663,6 +681,7 @@ async fn process_anthropic_line(
                             id,
                             name,
                             args_json: String::new(),
+                            extra_content: None,
                         },
                     );
                 }
@@ -704,6 +723,7 @@ async fn process_anthropic_line(
                         id: tc.id,
                         name: tc.name,
                         arguments,
+                        extra_content: tc.extra_content,
                     })))
                     .await;
             }
@@ -735,4 +755,50 @@ fn truncate_err(body: &str) -> String {
         s.push('…');
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn preserves_gemini_extra_content_thought_signature_roundtrip() {
+        let mut pending = BTreeMap::new();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let mut done_sent = false;
+
+        let line1 = r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_g1","type":"function","function":{"name":"search_notes","arguments":"{\"query\":"},"extra_content":{"google":{"thought_signature":"sig_abc_123"}}}]}}]}"#;
+        let line2 = r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"rust\"}"}}]}}]}"#;
+        let line3 = "data: [DONE]";
+
+        assert!(!process_openai_line(line1, &mut pending, &tx, &mut done_sent).await.unwrap());
+        assert!(!process_openai_line(line2, &mut pending, &tx, &mut done_sent).await.unwrap());
+        assert!(process_openai_line(line3, &mut pending, &tx, &mut done_sent).await.unwrap());
+
+        let chunk = rx.recv().await.unwrap().unwrap();
+        let StreamChunk::ToolCall(tc) = chunk else {
+            panic!("expected ToolCall");
+        };
+        assert_eq!(tc.id, "call_g1");
+        assert_eq!(tc.name, "search_notes");
+        assert_eq!(tc.arguments, json!({ "query": "rust" }));
+        assert_eq!(
+            tc.extra_content,
+            Some(json!({ "google": { "thought_signature": "sig_abc_123" } }))
+        );
+
+        let plain_tc = ToolCall {
+            id: "call_plain".to_string(),
+            name: "read_note".to_string(),
+            arguments: json!({ "id": "a.md" }),
+            extra_content: None,
+        };
+        let msgs = build_openai_messages(&[Message::assistant("", vec![tc, plain_tc])]);
+        let serialized_tcs = msgs[0]["tool_calls"].as_array().unwrap();
+        assert_eq!(
+            serialized_tcs[0]["extra_content"]["google"]["thought_signature"],
+            "sig_abc_123"
+        );
+        assert!(serialized_tcs[1].get("extra_content").is_none());
+    }
 }

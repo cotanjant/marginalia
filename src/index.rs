@@ -320,6 +320,36 @@ impl NoteIndex {
         merged.truncate(limit);
         Ok(merged)
     }
+
+    /// Return up to `limit` indexed chunks in deterministic note order (for wildcard/overview queries).
+    pub fn list_chunks(&self, limit: usize) -> Result<Vec<SearchHit>> {
+        let limit = limit.clamp(1, 50);
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("index mutex poisoned"))?;
+        let mut stmt = conn.prepare(
+            "SELECT note_id, heading, content FROM chunks ORDER BY note_id ASC, chunk_index ASC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |row| {
+            let note_id: String = row.get(0)?;
+            let heading: String = row.get(1)?;
+            let content: String = row.get(2)?;
+            let snippet = truncate_snippet(&content, 200);
+            Ok(SearchHit {
+                note_id,
+                heading,
+                snippet,
+                content,
+                score: 1.0,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
 }
 
 fn load_existing_fingerprints(conn: &Connection) -> Result<HashMap<String, FileFingerprint>> {
