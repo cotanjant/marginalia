@@ -1,16 +1,24 @@
+use crate::agent::{self, ChatHistoryItem};
 use crate::index::{NoteIndex, ReindexReport, SearchHit};
+use crate::llm::{EmbeddingClient, LlmClient, ReqwestEmbeddingClient, ReqwestLlmClient};
 use crate::notes::{self, NoteDocument, NoteError, NoteMeta};
-use crate::settings::{PublicSettings, Settings, SettingsStore, SettingsUpdate};
+use crate::settings::{
+    EmbeddingProviderKind, PublicSettings, Settings, SettingsStore, SettingsUpdate,
+};
 use axum::Json;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::Router;
+use futures_util::stream::Stream;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::convert::Infallible;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, mpsc};
 
 /// Shared application state injected into Axum handlers.
 #[derive(Clone)]
@@ -18,11 +26,26 @@ pub struct AppState {
     pub settings: Arc<RwLock<Settings>>,
     pub settings_store: Arc<SettingsStore>,
     pub index: NoteIndex,
+    pub llm: Arc<dyn LlmClient>,
+    pub embedder: Arc<dyn EmbeddingClient>,
 }
 
 impl AppState {
     /// Initialize state by loading settings from `<data_dir>/config.json` and opening SQLite index.
     pub fn from_data_dir(data_dir: impl AsRef<std::path::Path>) -> anyhow::Result<Self> {
+        Self::from_data_dir_with_clients(
+            data_dir,
+            Arc::new(ReqwestLlmClient::new()),
+            Arc::new(ReqwestEmbeddingClient::new()),
+        )
+    }
+
+    /// Initialize state with custom LLM and embedding client implementations (used in tests).
+    pub fn from_data_dir_with_clients(
+        data_dir: impl AsRef<std::path::Path>,
+        llm: Arc<dyn LlmClient>,
+        embedder: Arc<dyn EmbeddingClient>,
+    ) -> anyhow::Result<Self> {
         let store = SettingsStore::new(&data_dir);
         let settings = store.load()?;
         let index = NoteIndex::open(&data_dir)?;
@@ -36,6 +59,8 @@ impl AppState {
             settings: Arc::new(RwLock::new(settings)),
             settings_store: Arc::new(store),
             index,
+            llm,
+            embedder,
         })
     }
 }
@@ -48,6 +73,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/notes/{*id}", get(read_note_handler))
         .route("/api/search", get(search_handler))
         .route("/api/reindex", post(reindex_handler))
+        .route("/api/chat", post(chat_handler))
         .route("/api/settings", get(get_settings).put(put_settings))
         .route("/api/settings/", put(put_settings))
         .with_state(state)
@@ -179,15 +205,83 @@ async fn search_handler(
     State(state): State<AppState>,
     Query(params): Query<SearchParams>,
 ) -> Result<Json<SearchResponse>, ApiError> {
-    let index = state.index.clone();
+    let settings = state.settings.read().await.clone();
     let q = params.q;
     let limit = params.limit.unwrap_or(10);
-    let hits = tokio::task::spawn_blocking(move || index.search(&q, limit, None))
+
+    let query_emb = if !q.trim().is_empty()
+        && settings.embedding.provider == EmbeddingProviderKind::OpenAiCompatible
+        && !settings.embedding.base_url.trim().is_empty()
+        && !settings.embedding.model.trim().is_empty()
+    {
+        state
+            .embedder
+            .embed(&settings.embedding, std::slice::from_ref(&q))
+            .await
+            .ok()
+            .and_then(|mut v| v.pop())
+    } else {
+        None
+    };
+
+    let index = state.index.clone();
+    let hits = tokio::task::spawn_blocking(move || index.search(&q, limit, query_emb.as_deref()))
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?
         .map_err(|e| ApiError::internal(e.to_string()))?;
 
     Ok(Json(SearchResponse { hits }))
+}
+
+async fn reindex_and_embed(state: &AppState, notes_dir: String) -> Result<ReindexReport, ApiError> {
+    let index = state.index.clone();
+    let report = tokio::task::spawn_blocking(move || {
+        index.reindex_notes(PathBuf::from(notes_dir).as_path(), None)
+    })
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?
+    .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    let emb_cfg = state.settings.read().await.embedding.clone();
+    if emb_cfg.provider == EmbeddingProviderKind::OpenAiCompatible
+        && !emb_cfg.base_url.trim().is_empty()
+        && !emb_cfg.model.trim().is_empty()
+    {
+        let idx_for_missing = state.index.clone();
+        if let Ok(missing) =
+            tokio::task::spawn_blocking(move || idx_for_missing.chunks_missing_embeddings())
+                .await
+                .map_err(|e| ApiError::internal(e.to_string()))?
+        {
+            if !missing.is_empty() {
+                let mut computed: HashMap<(String, usize), Vec<f32>> = HashMap::new();
+                for batch in missing.chunks(32) {
+                    let inputs: Vec<String> = batch
+                        .iter()
+                        .map(|c| format!("{}\n\n{}", c.heading, c.content))
+                        .collect();
+                    match state.embedder.embed(&emb_cfg, &inputs).await {
+                        Ok(vecs) => {
+                            for (chunk, vec) in batch.iter().zip(vecs.into_iter()) {
+                                computed.insert((chunk.note_id.clone(), chunk.chunk_index), vec);
+                            }
+                        }
+                        Err(err) => {
+                            eprintln!("embedding reindex skipped batch: {err}");
+                            break;
+                        }
+                    }
+                }
+                if !computed.is_empty() {
+                    let idx_store = state.index.clone();
+                    let _ = tokio::task::spawn_blocking(move || idx_store.store_embeddings(&computed))
+                        .await;
+                }
+            }
+        }
+    }
+
+    Ok(report)
 }
 
 async fn reindex_handler(State(state): State<AppState>) -> Result<Json<ReindexReport>, ApiError> {
@@ -199,15 +293,48 @@ async fn reindex_handler(State(state): State<AppState>) -> Result<Json<ReindexRe
         .clone()
         .ok_or_else(|| ApiError::bad_request("notes_dir is not configured in settings"))?;
 
-    let index = state.index.clone();
-    let report = tokio::task::spawn_blocking(move || {
-        index.reindex_notes(PathBuf::from(notes_dir).as_path(), None)
-    })
-    .await
-    .map_err(|e| ApiError::internal(e.to_string()))?
-    .map_err(|e| ApiError::internal(e.to_string()))?;
-
+    let report = reindex_and_embed(&state, notes_dir).await?;
     Ok(Json(report))
+}
+
+#[derive(Deserialize)]
+struct ChatRequest {
+    question: String,
+    #[serde(default)]
+    history: Vec<ChatHistoryItem>,
+}
+
+async fn chat_handler(
+    State(state): State<AppState>,
+    Json(req): Json<ChatRequest>,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
+    let question = req.question.trim().to_string();
+    if question.is_empty() {
+        return Err(ApiError::bad_request("question must not be empty"));
+    }
+
+    let settings = state.settings.read().await.clone();
+    let index = state.index.clone();
+    let llm = state.llm.clone();
+    let embedder = state.embedder.clone();
+    let history = req.history;
+
+    let (tx, rx) = mpsc::channel(64);
+    tokio::spawn(async move {
+        agent::run_chat_stream(settings, index, llm, embedder, question, history, tx).await;
+    });
+
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        let evt = rx.recv().await?;
+        let name = evt.event_name();
+        let sse_event = Event::default()
+            .event(name)
+            .json_data(&evt)
+            .unwrap_or_else(|e| Event::default().event("error").data(e.to_string()));
+        Some((Ok(sse_event), rx))
+    });
+
+    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }
 
 async fn get_settings(State(state): State<AppState>) -> Json<PublicSettings> {
@@ -242,13 +369,7 @@ async fn put_settings(
     };
 
     if let Some(dir) = notes_dir {
-        let index = state.index.clone();
-        tokio::task::spawn_blocking(move || {
-            index.reindex_notes(PathBuf::from(dir).as_path(), None)
-        })
-        .await
-        .map_err(|e| ApiError::internal(e.to_string()))?
-        .map_err(|e| ApiError::internal(e.to_string()))?;
+        reindex_and_embed(&state, dir).await?;
     }
 
     Ok(Json(public))
