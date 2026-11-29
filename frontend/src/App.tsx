@@ -22,10 +22,12 @@ import {
 } from './api';
 import { MarkdownView, headingSlug } from './MarkdownView';
 import { SettingsModal } from './SettingsModal';
+import { isDesktopApp, pickNativeFolder } from './desktop';
+import { isLocalOllamaUrl } from './presets';
 
 interface ToolTraceItem {
   name: string;
-  args: string;
+  rawArgs: Record<string, unknown>;
   callIndex: number;
   maxCalls: number;
   summary?: string;
@@ -75,8 +77,12 @@ export function App() {
   const [turns, setTurns] = useState<ChatTurn[]>([]);
   const [chatBusy, setChatBusy] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
+  const editorRef = useRef<HTMLTextAreaElement | null>(null);
 
   const isDirty = activeNote !== null && draftContent !== activeNote.content;
+  const aiReady = Boolean(
+    settings?.chat.has_api_key || isLocalOllamaUrl(settings?.chat.base_url),
+  );
 
   useEffect(() => {
     if (!statusNotice) return;
@@ -256,6 +262,36 @@ export function App() {
     setStatusNotice('Settings saved and notes indexed.');
   };
 
+  const handleQuickChooseFolder = async () => {
+    if (!isDesktopApp()) {
+      setSettingsOpen(true);
+      return;
+    }
+    const picked = await pickNativeFolder();
+    if (!picked) return;
+    try {
+      await handleSaveSettings({ notes_dir: picked });
+    } catch (err) {
+      setStatusNotice(err instanceof Error ? err.message : 'Could not open folder');
+    }
+  };
+
+  const applyFormat = (prefix: string, suffix = '', placeholder = 'text') => {
+    const el = editorRef.current;
+    if (!el) return;
+    const start = el.selectionStart ?? draftContent.length;
+    const end = el.selectionEnd ?? draftContent.length;
+    const selected = draftContent.slice(start, end) || placeholder;
+    const next =
+      draftContent.slice(0, start) + prefix + selected + suffix + draftContent.slice(end);
+    setDraftContent(next);
+    window.requestAnimationFrame(() => {
+      el.focus();
+      const selStart = start + prefix.length;
+      el.setSelectionRange(selStart, selStart + selected.length);
+    });
+  };
+
   const handleReindex = async () => {
     setReindexing(true);
     setStatusNotice(null);
@@ -314,7 +350,7 @@ export function App() {
                   ...t.tools,
                   {
                     name: evt.name,
-                    args: JSON.stringify(evt.args),
+                    rawArgs: evt.args,
                     callIndex: evt.call_index,
                     maxCalls: evt.max_calls,
                   },
@@ -674,56 +710,148 @@ export function App() {
             }`}
           >
             {!activeNote ? (
-              <div className="empty-state">
-                <p>
-                  {configured
-                    ? 'Choose a note from the sidebar, create a new note, or click a citation chip.'
-                    : 'Configure your Markdown folder and chat provider in Settings to begin.'}
-                </p>
-              </div>
+              !configured ? (
+                <div className="onboarding-card">
+                  <h3>Get started in two quick steps</h3>
+                  <p className="muted-note">
+                    Your notes stay as plain Markdown files on your device—nothing leaves your
+                    computer except questions you ask your chosen AI.
+                  </p>
+                  <ol className="onboarding-steps">
+                    <li>
+                      <div className="step-text">
+                        <strong>1. Pick your Markdown notes folder</strong>
+                        <span>Browse to any existing folder of .md files (or an empty folder to start fresh).</span>
+                      </div>
+                      <button
+                        type="button"
+                        className="btn btn--primary"
+                        onClick={() => void handleQuickChooseFolder()}
+                      >
+                        Choose folder
+                      </button>
+                    </li>
+                    <li>
+                      <div className="step-text">
+                        <strong>2. Connect an AI provider</strong>
+                        <span>
+                          {aiReady
+                            ? `Ready (${settings?.chat.model ?? 'configured'}).`
+                            : 'Choose OpenAI, Google Gemini, Anthropic Claude, or local Ollama.'}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        className="btn btn--secondary"
+                        onClick={() => setSettingsOpen(true)}
+                      >
+                        {aiReady ? 'Review AI settings' : 'Set up AI'}
+                      </button>
+                    </li>
+                  </ol>
+                </div>
+              ) : (
+                <div className="empty-state">
+                  <p>Choose a note from the sidebar, create a new note, or click a citation chip.</p>
+                </div>
+              )
             ) : viewMode === 'read' ? (
               <MarkdownView content={activeNote.content} highlightHeading={targetHeading} />
-            ) : viewMode === 'edit' ? (
-              <div className="editor-wrap">
-                <label className="sr-only" htmlFor="note-editor-textarea">
-                  Markdown note content
-                </label>
-                <textarea
-                  id="note-editor-textarea"
-                  className="note-editor"
-                  value={draftContent}
-                  onChange={(e) => setDraftContent(e.target.value)}
-                  onKeyDown={(e) => {
-                    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
-                      e.preventDefault();
-                      if (isDirty) void handleSaveNote(false);
-                    }
-                  }}
-                />
-              </div>
             ) : (
-              <div className="split-editor">
-                <div className="editor-wrap">
-                  <label className="sr-only" htmlFor="note-editor-textarea">
-                    Markdown note content
-                  </label>
-                  <textarea
-                    id="note-editor-textarea"
-                    className="note-editor"
-                    value={draftContent}
-                    onChange={(e) => setDraftContent(e.target.value)}
-                    onKeyDown={(e) => {
-                      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
-                        e.preventDefault();
-                        if (isDirty) void handleSaveNote(false);
-                      }
-                    }}
-                  />
+              <>
+                <div className="format-toolbar" role="toolbar" aria-label="Markdown formatting">
+                  <div className="viewer-controls">
+                    <button
+                      type="button"
+                      className="fmt-btn"
+                      onClick={() => applyFormat('## ', '', 'Heading')}
+                    >
+                      H2
+                    </button>
+                    <button
+                      type="button"
+                      className="fmt-btn"
+                      onClick={() => applyFormat('**', '**', 'bold text')}
+                    >
+                      Bold
+                    </button>
+                    <button
+                      type="button"
+                      className="fmt-btn"
+                      onClick={() => applyFormat('*', '*', 'italic text')}
+                    >
+                      Italic
+                    </button>
+                    <button
+                      type="button"
+                      className="fmt-btn"
+                      onClick={() => applyFormat('\n- ', '', 'List item')}
+                    >
+                      List
+                    </button>
+                    <button
+                      type="button"
+                      className="fmt-btn"
+                      onClick={() => applyFormat('`', '`', 'code')}
+                    >
+                      Code
+                    </button>
+                    <button
+                      type="button"
+                      className="fmt-btn"
+                      onClick={() => applyFormat('\n> ', '', 'Quote')}
+                    >
+                      Quote
+                    </button>
+                  </div>
+                  <span className="shortcut-hint">Ctrl+S to save</span>
                 </div>
-                <div className="split-preview">
-                  <MarkdownView content={draftContent} highlightHeading={targetHeading} />
-                </div>
-              </div>
+
+                {viewMode === 'edit' ? (
+                  <div className="editor-wrap">
+                    <label className="sr-only" htmlFor="note-editor-textarea">
+                      Markdown note content
+                    </label>
+                    <textarea
+                      ref={editorRef}
+                      id="note-editor-textarea"
+                      className="note-editor"
+                      value={draftContent}
+                      onChange={(e) => setDraftContent(e.target.value)}
+                      onKeyDown={(e) => {
+                        if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+                          e.preventDefault();
+                          if (isDirty) void handleSaveNote(false);
+                        }
+                      }}
+                    />
+                  </div>
+                ) : (
+                  <div className="split-editor">
+                    <div className="editor-wrap">
+                      <label className="sr-only" htmlFor="note-editor-textarea">
+                        Markdown note content
+                      </label>
+                      <textarea
+                        ref={editorRef}
+                        id="note-editor-textarea"
+                        className="note-editor"
+                        value={draftContent}
+                        onChange={(e) => setDraftContent(e.target.value)}
+                        onKeyDown={(e) => {
+                          if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+                            e.preventDefault();
+                            if (isDirty) void handleSaveNote(false);
+                          }
+                        }}
+                      />
+                    </div>
+                    <div className="split-preview">
+                      <MarkdownView content={draftContent} highlightHeading={targetHeading} />
+                    </div>
+                  </div>
+                )}
+              </>
             )}
           </div>
         </section>
@@ -735,14 +863,27 @@ export function App() {
         >
           <div className="pane-header">
             <h2 id="chat-heading">Margin Q&amp;A</h2>
-            <span className="heading-count">Read-only · max 5 tools</span>
+            <span className="heading-count">Read-only · max 5 steps</span>
           </div>
 
           <div className="pane-scroll chat-scroll">
+            {configured && !aiReady && (
+              <div className="setup-nudge">
+                <span>Connect an AI provider to ask questions about your notes.</span>
+                <button
+                  type="button"
+                  className="btn btn--secondary btn--compact"
+                  onClick={() => setSettingsOpen(true)}
+                >
+                  Set up AI
+                </button>
+              </div>
+            )}
+
             {turns.length === 0 ? (
               <div className="empty-state">
                 <p>
-                  Ask a question about your notes. Answers stream over SSE with clickable{' '}
+                  Ask a question about your notes. Answers stream live with clickable{' '}
                   <code>[note § heading]</code> citations.
                 </p>
               </div>
@@ -755,14 +896,13 @@ export function App() {
                     {turn.tools.length > 0 && (
                       <details className="tool-trace" open={turn.streaming}>
                         <summary>
-                          Tool calls ({turn.tools[turn.tools.length - 1].callIndex} /{' '}
+                          Note lookups ({turn.tools[turn.tools.length - 1].callIndex} /{' '}
                           {turn.tools[0].maxCalls})
                         </summary>
                         <ul className="tool-list">
                           {turn.tools.map((tool, ti) => (
                             <li key={ti}>
-                              <code>{tool.name}</code>{' '}
-                              <span className="tool-args">{tool.args}</span>
+                              <span>{formatToolLabel(tool)}</span>
                               {tool.summary && (
                                 <span className="tool-summary"> — {tool.summary}</span>
                               )}
@@ -854,6 +994,19 @@ export function App() {
       />
     </div>
   );
+}
+
+function formatToolLabel(tool: ToolTraceItem): string {
+  if (tool.name === 'search_notes') {
+    const q = typeof tool.rawArgs.query === 'string' ? tool.rawArgs.query.trim() : '';
+    if (!q || q === '*') return 'Listed vault notes';
+    return `Searched notes for “${q}”`;
+  }
+  if (tool.name === 'read_note') {
+    const id = typeof tool.rawArgs.id === 'string' ? tool.rawArgs.id.trim() : '';
+    return id ? `Opened ${id}` : 'Opened note';
+  }
+  return tool.name;
 }
 
 function renderAnswerWithCitations(

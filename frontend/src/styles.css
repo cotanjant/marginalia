@@ -850,6 +850,139 @@ textarea {
   gap: 12px;
 }
 
+.field-hint {
+  font-size: 13px;
+  color: var(--p-muted);
+}
+
+.advanced-details {
+  border-top: 1px solid var(--line);
+  padding-top: 8px;
+}
+
+.advanced-details summary {
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--p-muted);
+  margin-bottom: 8px;
+}
+
+.test-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.test-ok {
+  font-size: 14px;
+  color: var(--p-action);
+}
+
+.test-err {
+  font-size: 14px;
+  color: var(--danger);
+}
+
+.onboarding-card {
+  max-width: 620px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-md);
+  background: var(--p-surface);
+  padding: 24px;
+}
+
+.onboarding-card h3 {
+  margin: 0 0 8px;
+  font-family: var(--font-display);
+  font-size: 20px;
+  font-weight: 500;
+}
+
+.onboarding-steps {
+  list-style: none;
+  margin: 20px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.onboarding-steps li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+  padding: 14px 16px;
+  background: var(--p-bg);
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+}
+
+.step-text {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 1;
+  min-width: 220px;
+}
+
+.step-text span {
+  font-size: 14px;
+  color: var(--p-muted);
+}
+
+.format-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+  padding: 6px 8px;
+  background: var(--p-surface);
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+}
+
+.fmt-btn {
+  min-height: 32px;
+  padding: 0 10px;
+  background: var(--p-bg);
+  color: var(--p-ink);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-sm);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.fmt-btn:hover {
+  border-color: var(--p-action);
+  color: var(--p-action);
+}
+
+.shortcut-hint {
+  font-size: 12px;
+  color: var(--p-muted);
+}
+
+.setup-nudge {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+  padding: 10px 12px;
+  background: var(--p-surface);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-sm);
+  font-size: 14px;
+}
+
 @media (max-width: 1024px) {
   .mobile-tabs {
     display: flex;

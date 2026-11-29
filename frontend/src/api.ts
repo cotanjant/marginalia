@@ -1,3 +1,5 @@
+import { getDesktopApiBase, isDesktopApp } from './desktop';
+
 export type ChatProviderKind = 'openai_compatible' | 'anthropic';
 export type EmbeddingProviderKind = 'none' | 'openai_compatible';
 
@@ -119,6 +121,21 @@ export type AgentEvent =
       message: string;
     };
 
+let apiBasePromise: Promise<string> | null = null;
+
+export async function getApiBase(): Promise<string> {
+  if (!isDesktopApp()) return '';
+  if (!apiBasePromise) {
+    apiBasePromise = getDesktopApiBase().catch(() => '');
+  }
+  return apiBasePromise;
+}
+
+async function apiFetch(path: string, init?: RequestInit): Promise<Response> {
+  const base = await getApiBase();
+  return fetch(`${base}${path}`, init);
+}
+
 async function parseJsonOrThrow<T>(res: Response): Promise<T> {
   if (!res.ok) {
     let message = `Request failed (${res.status})`;
@@ -134,7 +151,7 @@ async function parseJsonOrThrow<T>(res: Response): Promise<T> {
 }
 
 export async function listNotes(): Promise<NotesListResponse> {
-  const res = await fetch('/api/notes');
+  const res = await apiFetch('/api/notes');
   return parseJsonOrThrow<NotesListResponse>(res);
 }
 
@@ -146,12 +163,12 @@ function encodeNotePath(noteId: string): string {
 }
 
 export async function readNote(noteId: string): Promise<NoteDocument> {
-  const res = await fetch(`/api/notes/${encodeNotePath(noteId)}`);
+  const res = await apiFetch(`/api/notes/${encodeNotePath(noteId)}`);
   return parseJsonOrThrow<NoteDocument>(res);
 }
 
 export async function createNote(id: string, content: string): Promise<NoteDocument> {
-  const res = await fetch('/api/notes', {
+  const res = await apiFetch('/api/notes', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ id, content }),
@@ -164,7 +181,7 @@ export async function saveNote(
   content: string,
   expectedHash?: string,
 ): Promise<NoteDocument> {
-  const res = await fetch(`/api/notes/${encodeNotePath(id)}`, {
+  const res = await apiFetch(`/api/notes/${encodeNotePath(id)}`, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -186,7 +203,7 @@ export async function saveNote(
 }
 
 export async function deleteNote(id: string): Promise<void> {
-  const res = await fetch(`/api/notes/${encodeNotePath(id)}`, {
+  const res = await apiFetch(`/api/notes/${encodeNotePath(id)}`, {
     method: 'DELETE',
   });
   await parseJsonOrThrow<{ deleted: string }>(res);
@@ -194,28 +211,46 @@ export async function deleteNote(id: string): Promise<void> {
 
 export async function searchNotes(query: string, limit = 15): Promise<SearchHit[]> {
   const params = new URLSearchParams({ q: query, limit: String(limit) });
-  const res = await fetch(`/api/search?${params.toString()}`);
+  const res = await apiFetch(`/api/search?${params.toString()}`);
   const data = await parseJsonOrThrow<{ hits: SearchHit[] }>(res);
   return data.hits;
 }
 
 export async function reindexNotes(): Promise<ReindexReport> {
-  const res = await fetch('/api/reindex', { method: 'POST' });
+  const res = await apiFetch('/api/reindex', { method: 'POST' });
   return parseJsonOrThrow<ReindexReport>(res);
 }
 
 export async function getSettings(): Promise<PublicSettings> {
-  const res = await fetch('/api/settings');
+  const res = await apiFetch('/api/settings');
   return parseJsonOrThrow<PublicSettings>(res);
 }
 
 export async function putSettings(update: SettingsUpdate): Promise<PublicSettings> {
-  const res = await fetch('/api/settings', {
+  const res = await apiFetch('/api/settings', {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(update),
   });
   return parseJsonOrThrow<PublicSettings>(res);
+}
+
+export interface TestConnectionResult {
+  ok: boolean;
+  message: string;
+}
+
+export async function testConnection(payload: {
+  target: 'chat' | 'embedding';
+  chat?: ProviderUpdate<ChatProviderKind>;
+  embedding?: ProviderUpdate<EmbeddingProviderKind>;
+}): Promise<TestConnectionResult> {
+  const res = await apiFetch('/api/settings/test', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return parseJsonOrThrow<TestConnectionResult>(res);
 }
 
 export async function streamChat(
@@ -224,7 +259,7 @@ export async function streamChat(
   onEvent: (evt: AgentEvent) => void,
   signal?: AbortSignal,
 ): Promise<void> {
-  const res = await fetch('/api/chat', {
+  const res = await apiFetch('/api/chat', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ question, history }),

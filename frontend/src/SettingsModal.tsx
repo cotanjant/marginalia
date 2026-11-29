@@ -4,7 +4,18 @@ import {
   EmbeddingProviderKind,
   PublicSettings,
   SettingsUpdate,
+  TestConnectionResult,
+  testConnection,
 } from './api';
+import { isDesktopApp, pickNativeFolder } from './desktop';
+import {
+  CHAT_PRESETS,
+  ChatPresetId,
+  EMBEDDING_PRESETS,
+  EmbeddingPresetId,
+  detectChatPreset,
+  detectEmbeddingPreset,
+} from './presets';
 
 interface SettingsModalProps {
   open: boolean;
@@ -13,24 +24,36 @@ interface SettingsModalProps {
   onSave: (update: SettingsUpdate) => Promise<void>;
 }
 
+const CUSTOM_MODEL_OPTION = '__custom__';
+
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   open,
   settings,
   onClose,
   onSave,
 }) => {
+  const desktop = isDesktopApp();
   const [notesDir, setNotesDir] = useState('');
+
+  const [chatPreset, setChatPreset] = useState<ChatPresetId>('openai');
   const [chatProvider, setChatProvider] = useState<ChatProviderKind>('openai_compatible');
   const [chatBaseUrl, setChatBaseUrl] = useState('https://api.openai.com/v1');
   const [chatModel, setChatModel] = useState('gpt-4o-mini');
+  const [chatCustomModel, setChatCustomModel] = useState(false);
   const [chatApiKey, setChatApiKey] = useState('');
   const [clearChatKey, setClearChatKey] = useState(false);
+  const [testingChat, setTestingChat] = useState(false);
+  const [chatTestResult, setChatTestResult] = useState<TestConnectionResult | null>(null);
 
+  const [embPreset, setEmbPreset] = useState<EmbeddingPresetId>('none');
   const [embProvider, setEmbProvider] = useState<EmbeddingProviderKind>('none');
   const [embBaseUrl, setEmbBaseUrl] = useState('https://api.openai.com/v1');
   const [embModel, setEmbModel] = useState('text-embedding-3-small');
+  const [embCustomModel, setEmbCustomModel] = useState(false);
   const [embApiKey, setEmbApiKey] = useState('');
   const [clearEmbKey, setClearEmbKey] = useState(false);
+  const [testingEmb, setTestingEmb] = useState(false);
+  const [embTestResult, setEmbTestResult] = useState<TestConnectionResult | null>(null);
 
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -38,17 +61,29 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   useEffect(() => {
     if (!open || !settings) return;
     setNotesDir(settings.notes_dir ?? '');
+
+    const cId = detectChatPreset(settings.chat);
+    const cPreset = CHAT_PRESETS.find((p) => p.id === cId)!;
+    setChatPreset(cId);
     setChatProvider(settings.chat.provider);
     setChatBaseUrl(settings.chat.base_url);
     setChatModel(settings.chat.model);
+    setChatCustomModel(!cPreset.models.includes(settings.chat.model));
     setChatApiKey('');
     setClearChatKey(false);
+    setChatTestResult(null);
 
+    const eId = detectEmbeddingPreset(settings.embedding);
+    const ePreset = EMBEDDING_PRESETS.find((p) => p.id === eId)!;
+    setEmbPreset(eId);
     setEmbProvider(settings.embedding.provider);
     setEmbBaseUrl(settings.embedding.base_url);
     setEmbModel(settings.embedding.model);
+    setEmbCustomModel(!ePreset.models.includes(settings.embedding.model));
     setEmbApiKey('');
     setClearEmbKey(false);
+    setEmbTestResult(null);
+
     setError(null);
   }, [open, settings]);
 
@@ -63,35 +98,78 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   if (!open) return null;
 
+  const activeChatPreset = CHAT_PRESETS.find((p) => p.id === chatPreset)!;
+  const activeEmbPreset = EMBEDDING_PRESETS.find((p) => p.id === embPreset)!;
+
+  const buildChatPayload = () => ({
+    provider: chatProvider,
+    base_url: chatBaseUrl.trim(),
+    model: chatModel.trim(),
+    ...(clearChatKey
+      ? { clear_api_key: true }
+      : chatApiKey.trim()
+        ? { api_key: chatApiKey.trim() }
+        : {}),
+  });
+
+  const buildEmbPayload = () => ({
+    provider: embProvider,
+    base_url: embBaseUrl.trim(),
+    model: embModel.trim(),
+    ...(clearEmbKey
+      ? { clear_api_key: true }
+      : embApiKey.trim()
+        ? { api_key: embApiKey.trim() }
+        : {}),
+  });
+
+  const handleBrowseFolder = async () => {
+    const picked = await pickNativeFolder();
+    if (picked) setNotesDir(picked);
+  };
+
+  const handleTestChat = async () => {
+    setTestingChat(true);
+    setChatTestResult(null);
+    try {
+      const res = await testConnection({ target: 'chat', chat: buildChatPayload() });
+      setChatTestResult(res);
+    } catch (err) {
+      setChatTestResult({
+        ok: false,
+        message: err instanceof Error ? err.message : 'Connection test failed',
+      });
+    } finally {
+      setTestingChat(false);
+    }
+  };
+
+  const handleTestEmbedding = async () => {
+    setTestingEmb(true);
+    setEmbTestResult(null);
+    try {
+      const res = await testConnection({ target: 'embedding', embedding: buildEmbPayload() });
+      setEmbTestResult(res);
+    } catch (err) {
+      setEmbTestResult({
+        ok: false,
+        message: err instanceof Error ? err.message : 'Connection test failed',
+      });
+    } finally {
+      setTestingEmb(false);
+    }
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setSaving(true);
     setError(null);
     try {
-      const payload: SettingsUpdate = {
+      await onSave({
         notes_dir: notesDir.trim(),
-        chat: {
-          provider: chatProvider,
-          base_url: chatBaseUrl.trim(),
-          model: chatModel.trim(),
-          ...(clearChatKey
-            ? { clear_api_key: true }
-            : chatApiKey.trim()
-              ? { api_key: chatApiKey.trim() }
-              : {}),
-        },
-        embedding: {
-          provider: embProvider,
-          base_url: embBaseUrl.trim(),
-          model: embModel.trim(),
-          ...(clearEmbKey
-            ? { clear_api_key: true }
-            : embApiKey.trim()
-              ? { api_key: embApiKey.trim() }
-              : {}),
-        },
-      };
-      await onSave(payload);
+        chat: buildChatPayload(),
+        embedding: buildEmbPayload(),
+      });
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to save settings');
@@ -110,7 +188,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         onClick={(e) => e.stopPropagation()}
       >
         <div className="modal-header">
-          <h2 id="settings-title">Workspace and provider settings</h2>
+          <h2 id="settings-title">Workspace and AI settings</h2>
           <button type="button" className="btn btn--secondary" onClick={onClose}>
             Close dialog
           </button>
@@ -118,74 +196,120 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
         <form onSubmit={handleSubmit} className="settings-form">
           <p className="muted-note">
-            API keys stay inside the local backend configuration file and are never sent back to the
-            browser.
+            Your notes stay in plain Markdown files on your computer. API keys are saved only in
+            your local settings file and never shared.
           </p>
 
           <fieldset className="settings-group">
-            <legend>Markdown notes folder</legend>
+            <legend>1. Notes folder</legend>
             <div className="field">
-              <label htmlFor="notes-dir-input">Folder path</label>
-              <input
-                id="notes-dir-input"
-                type="text"
-                value={notesDir}
-                onChange={(e) => setNotesDir(e.target.value)}
-                placeholder="/home/user/notes"
-                autoComplete="off"
-              />
+              <label htmlFor="notes-dir-input">Folder containing your .md notes</label>
+              <div className="input-action-row">
+                <input
+                  id="notes-dir-input"
+                  type="text"
+                  value={notesDir}
+                  onChange={(e) => setNotesDir(e.target.value)}
+                  placeholder="/home/user/notes"
+                  autoComplete="off"
+                />
+                {desktop && (
+                  <button
+                    type="button"
+                    className="btn btn--secondary"
+                    onClick={() => void handleBrowseFolder()}
+                  >
+                    Browse folder…
+                  </button>
+                )}
+              </div>
             </div>
           </fieldset>
 
           <fieldset className="settings-group">
-            <legend>Chat model provider</legend>
+            <legend>2. AI Assistant (Chat)</legend>
             <div className="field-row">
               <div className="field">
-                <label htmlFor="chat-provider-select">Provider</label>
+                <label htmlFor="chat-preset-select">AI service</label>
                 <select
-                  id="chat-provider-select"
-                  value={chatProvider}
+                  id="chat-preset-select"
+                  value={chatPreset}
                   onChange={(e) => {
-                    const next = e.target.value as ChatProviderKind;
-                    setChatProvider(next);
-                    if (next === 'anthropic' && chatBaseUrl.includes('openai.com')) {
-                      setChatBaseUrl('https://api.anthropic.com');
-                      setChatModel('claude-sonnet-4-5');
-                    } else if (
-                      next === 'openai_compatible' &&
-                      chatBaseUrl.includes('anthropic.com')
-                    ) {
-                      setChatBaseUrl('https://api.openai.com/v1');
-                      setChatModel('gpt-4o-mini');
+                    const id = e.target.value as ChatPresetId;
+                    const preset = CHAT_PRESETS.find((p) => p.id === id)!;
+                    setChatPreset(id);
+                    setChatProvider(preset.provider);
+                    if (preset.baseUrl) setChatBaseUrl(preset.baseUrl);
+                    if (preset.models.length > 0) {
+                      setChatModel(preset.models[0]);
+                      setChatCustomModel(false);
+                    } else {
+                      setChatCustomModel(true);
                     }
+                    setChatTestResult(null);
                   }}
                 >
-                  <option value="openai_compatible">OpenAI-compatible</option>
-                  <option value="anthropic">Anthropic</option>
+                  {CHAT_PRESETS.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.label}
+                    </option>
+                  ))}
                 </select>
               </div>
+
               <div className="field">
-                <label htmlFor="chat-model-input">Chat model</label>
+                <label htmlFor="chat-model-select">Model</label>
+                {activeChatPreset.models.length > 0 ? (
+                  <select
+                    id="chat-model-select"
+                    value={chatCustomModel ? CUSTOM_MODEL_OPTION : chatModel}
+                    onChange={(e) => {
+                      if (e.target.value === CUSTOM_MODEL_OPTION) {
+                        setChatCustomModel(true);
+                      } else {
+                        setChatCustomModel(false);
+                        setChatModel(e.target.value);
+                      }
+                      setChatTestResult(null);
+                    }}
+                  >
+                    {activeChatPreset.models.map((m) => (
+                      <option key={m} value={m}>
+                        {m}
+                      </option>
+                    ))}
+                    <option value={CUSTOM_MODEL_OPTION}>Custom model name…</option>
+                  </select>
+                ) : (
+                  <input
+                    id="chat-model-select"
+                    type="text"
+                    value={chatModel}
+                    onChange={(e) => setChatModel(e.target.value)}
+                    placeholder="e.g. deepseek-chat"
+                  />
+                )}
+              </div>
+            </div>
+
+            {chatCustomModel && activeChatPreset.models.length > 0 && (
+              <div className="field">
+                <label htmlFor="chat-custom-model">Custom model name</label>
                 <input
-                  id="chat-model-input"
+                  id="chat-custom-model"
                   type="text"
                   value={chatModel}
                   onChange={(e) => setChatModel(e.target.value)}
+                  placeholder="Enter exact model ID"
                 />
               </div>
-            </div>
-            <div className="field">
-              <label htmlFor="chat-base-url">Chat base URL</label>
-              <input
-                id="chat-base-url"
-                type="url"
-                value={chatBaseUrl}
-                onChange={(e) => setChatBaseUrl(e.target.value)}
-              />
-            </div>
+            )}
+
             <div className="field">
               <div className="label-row">
-                <label htmlFor="chat-api-key">Chat API key</label>
+                <label htmlFor="chat-api-key">
+                  {activeChatPreset.needsKey ? 'API key' : 'API key (optional for Ollama)'}
+                </label>
                 {settings?.chat.has_api_key && !clearChatKey && (
                   <span className="status-pill">Saved on backend</span>
                 )}
@@ -198,11 +322,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   onChange={(e) => {
                     setChatApiKey(e.target.value);
                     setClearChatKey(false);
+                    setChatTestResult(null);
                   }}
                   placeholder={
                     settings?.chat.has_api_key
                       ? 'Leave blank to keep saved key'
-                      : 'Enter chat API key'
+                      : activeChatPreset.needsKey
+                        ? 'Paste your API key'
+                        : 'Not needed for local Ollama'
                   }
                   autoComplete="off"
                 />
@@ -219,82 +346,199 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </button>
                 )}
               </div>
+              <span className="field-hint">{activeChatPreset.hint}</span>
+            </div>
+
+            <details className="advanced-details" open={chatPreset === 'custom'}>
+              <summary>Advanced endpoint URL</summary>
+              <div className="field">
+                <label htmlFor="chat-base-url">Base URL</label>
+                <input
+                  id="chat-base-url"
+                  type="url"
+                  value={chatBaseUrl}
+                  onChange={(e) => setChatBaseUrl(e.target.value)}
+                  placeholder="https://api.openai.com/v1"
+                />
+              </div>
+            </details>
+
+            <div className="test-row">
+              <button
+                type="button"
+                className="btn btn--secondary btn--compact"
+                onClick={() => void handleTestChat()}
+                disabled={testingChat}
+              >
+                {testingChat ? 'Testing connection…' : 'Test connection'}
+              </button>
+              {chatTestResult && (
+                <span
+                  className={chatTestResult.ok ? 'test-ok' : 'test-err'}
+                  role="status"
+                >
+                  {chatTestResult.message}
+                </span>
+              )}
             </div>
           </fieldset>
 
           <fieldset className="settings-group">
-            <legend>Embedding provider (separate)</legend>
-            <div className="field-row">
-              <div className="field">
-                <label htmlFor="emb-provider-select">Provider</label>
-                <select
-                  id="emb-provider-select"
-                  value={embProvider}
-                  onChange={(e) => setEmbProvider(e.target.value as EmbeddingProviderKind)}
-                >
-                  <option value="none">Disabled (SQLite FTS5 only)</option>
-                  <option value="openai_compatible">OpenAI-compatible</option>
-                </select>
-              </div>
-              <div className="field">
-                <label htmlFor="emb-model-input">Embedding model</label>
-                <input
-                  id="emb-model-input"
-                  type="text"
-                  value={embModel}
-                  onChange={(e) => setEmbModel(e.target.value)}
-                  disabled={embProvider === 'none'}
-                />
-              </div>
-            </div>
+            <legend>3. Search &amp; Embeddings (Optional)</legend>
             <div className="field">
-              <label htmlFor="emb-base-url">Embedding base URL</label>
-              <input
-                id="emb-base-url"
-                type="url"
-                value={embBaseUrl}
-                onChange={(e) => setEmbBaseUrl(e.target.value)}
-                disabled={embProvider === 'none'}
-              />
-            </div>
-            <div className="field">
-              <div className="label-row">
-                <label htmlFor="emb-api-key">Embedding API key</label>
-                {settings?.embedding.has_api_key && !clearEmbKey && (
-                  <span className="status-pill">Saved on backend</span>
-                )}
-              </div>
-              <div className="input-action-row">
-                <input
-                  id="emb-api-key"
-                  type="password"
-                  value={embApiKey}
-                  onChange={(e) => {
-                    setEmbApiKey(e.target.value);
-                    setClearEmbKey(false);
-                  }}
-                  placeholder={
-                    settings?.embedding.has_api_key
-                      ? 'Leave blank to keep saved key'
-                      : 'Optional for local endpoints'
+              <label htmlFor="emb-preset-select">Search mode</label>
+              <select
+                id="emb-preset-select"
+                value={embPreset}
+                onChange={(e) => {
+                  const id = e.target.value as EmbeddingPresetId;
+                  const preset = EMBEDDING_PRESETS.find((p) => p.id === id)!;
+                  setEmbPreset(id);
+                  setEmbProvider(preset.provider);
+                  if (preset.baseUrl) setEmbBaseUrl(preset.baseUrl);
+                  if (preset.models.length > 0) {
+                    setEmbModel(preset.models[0]);
+                    setEmbCustomModel(false);
+                  } else {
+                    setEmbCustomModel(true);
                   }
-                  disabled={embProvider === 'none'}
-                  autoComplete="off"
-                />
-                {settings?.embedding.has_api_key && (
+                  setEmbTestResult(null);
+                }}
+              >
+                {EMBEDDING_PRESETS.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.label}
+                  </option>
+                ))}
+              </select>
+              <span className="field-hint">{activeEmbPreset.hint}</span>
+            </div>
+
+            {embProvider !== 'none' && (
+              <>
+                <div className="field-row">
+                  <div className="field">
+                    <label htmlFor="emb-model-select">Embedding model</label>
+                    {activeEmbPreset.models.length > 0 ? (
+                      <select
+                        id="emb-model-select"
+                        value={embCustomModel ? CUSTOM_MODEL_OPTION : embModel}
+                        onChange={(e) => {
+                          if (e.target.value === CUSTOM_MODEL_OPTION) {
+                            setEmbCustomModel(true);
+                          } else {
+                            setEmbCustomModel(false);
+                            setEmbModel(e.target.value);
+                          }
+                          setEmbTestResult(null);
+                        }}
+                      >
+                        {activeEmbPreset.models.map((m) => (
+                          <option key={m} value={m}>
+                            {m}
+                          </option>
+                        ))}
+                        <option value={CUSTOM_MODEL_OPTION}>Custom model name…</option>
+                      </select>
+                    ) : (
+                      <input
+                        id="emb-model-select"
+                        type="text"
+                        value={embModel}
+                        onChange={(e) => setEmbModel(e.target.value)}
+                      />
+                    )}
+                  </div>
+
+                  <div className="field">
+                    <div className="label-row">
+                      <label htmlFor="emb-api-key">
+                        {activeEmbPreset.needsKey ? 'Embedding API key' : 'API key (optional)'}
+                      </label>
+                      {settings?.embedding.has_api_key && !clearEmbKey && (
+                        <span className="status-pill">Saved</span>
+                      )}
+                    </div>
+                    <div className="input-action-row">
+                      <input
+                        id="emb-api-key"
+                        type="password"
+                        value={embApiKey}
+                        onChange={(e) => {
+                          setEmbApiKey(e.target.value);
+                          setClearEmbKey(false);
+                          setEmbTestResult(null);
+                        }}
+                        placeholder={
+                          settings?.embedding.has_api_key
+                            ? 'Keep saved key'
+                            : activeEmbPreset.needsKey
+                              ? 'Paste key'
+                              : 'Optional'
+                        }
+                        autoComplete="off"
+                      />
+                      {settings?.embedding.has_api_key && (
+                        <button
+                          type="button"
+                          className="btn btn--secondary btn--compact"
+                          onClick={() => {
+                            setEmbApiKey('');
+                            setClearEmbKey((v) => !v);
+                          }}
+                        >
+                          {clearEmbKey ? 'Keep' : 'Clear'}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                {embCustomModel && activeEmbPreset.models.length > 0 && (
+                  <div className="field">
+                    <label htmlFor="emb-custom-model">Custom embedding model</label>
+                    <input
+                      id="emb-custom-model"
+                      type="text"
+                      value={embModel}
+                      onChange={(e) => setEmbModel(e.target.value)}
+                    />
+                  </div>
+                )}
+
+                <details className="advanced-details" open={embPreset === 'custom'}>
+                  <summary>Advanced embedding endpoint URL</summary>
+                  <div className="field">
+                    <label htmlFor="emb-base-url">Base URL</label>
+                    <input
+                      id="emb-base-url"
+                      type="url"
+                      value={embBaseUrl}
+                      onChange={(e) => setEmbBaseUrl(e.target.value)}
+                    />
+                  </div>
+                </details>
+
+                <div className="test-row">
                   <button
                     type="button"
-                    className="btn btn--secondary"
-                    onClick={() => {
-                      setEmbApiKey('');
-                      setClearEmbKey((v) => !v);
-                    }}
+                    className="btn btn--secondary btn--compact"
+                    onClick={() => void handleTestEmbedding()}
+                    disabled={testingEmb}
                   >
-                    {clearEmbKey ? 'Keep key' : 'Clear key'}
+                    {testingEmb ? 'Testing…' : 'Test embedding connection'}
                   </button>
-                )}
-              </div>
-            </div>
+                  {embTestResult && (
+                    <span
+                      className={embTestResult.ok ? 'test-ok' : 'test-err'}
+                      role="status"
+                    >
+                      {embTestResult.message}
+                    </span>
+                  )}
+                </div>
+              </>
+            )}
           </fieldset>
 
           {error && (
@@ -305,10 +549,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
           <div className="modal-actions">
             <button type="button" className="btn btn--secondary" onClick={onClose}>
-              Cancel changes
+              Cancel
             </button>
             <button type="submit" className="btn btn--primary" disabled={saving}>
-              {saving ? 'Saving settings…' : 'Save settings'}
+              {saving ? 'Saving…' : 'Save settings'}
             </button>
           </div>
         </form>
