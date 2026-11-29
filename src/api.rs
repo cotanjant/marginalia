@@ -1,24 +1,30 @@
 use crate::agent::{self, ChatHistoryItem};
 use crate::index::{NoteIndex, ReindexReport, SearchHit};
-use crate::llm::{EmbeddingClient, LlmClient, ReqwestEmbeddingClient, ReqwestLlmClient};
+use crate::llm::{
+    EmbeddingClient, LlmClient, Message, ReqwestEmbeddingClient, ReqwestLlmClient, StreamChunk,
+};
 use crate::notes::{self, NoteDocument, NoteError, NoteMeta};
 use crate::settings::{
-    EmbeddingProviderKind, PublicSettings, Settings, SettingsStore, SettingsUpdate,
+    ChatProviderKind, EmbeddingProviderKind, ProviderUpdate, PublicSettings, Settings,
+    SettingsStore, SettingsUpdate,
 };
 use axum::Json;
 use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post, put};
 use axum::Router;
+use futures_util::StreamExt;
 use futures_util::stream::Stream;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::{RwLock, mpsc};
+use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
 
 /// Shared application state injected into Axum handlers.
@@ -71,6 +77,34 @@ pub fn build_router(state: AppState) -> Router {
     build_router_with_static_dir(state, PathBuf::from("frontend/dist"))
 }
 
+fn is_allowed_local_origin(origin: &HeaderValue) -> bool {
+    let Ok(s) = origin.to_str() else {
+        return false;
+    };
+    matches!(
+        s,
+        "tauri://localhost" | "http://tauri.localhost" | "https://tauri.localhost"
+    ) || s == "http://localhost"
+        || s.starts_with("http://localhost:")
+        || s == "http://127.0.0.1"
+        || s.starts_with("http://127.0.0.1:")
+}
+
+fn cors_layer() -> CorsLayer {
+    CorsLayer::new()
+        .allow_origin(AllowOrigin::predicate(|origin, _req| {
+            is_allowed_local_origin(origin)
+        }))
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PUT,
+            Method::DELETE,
+            Method::OPTIONS,
+        ])
+        .allow_headers([header::CONTENT_TYPE])
+}
+
 /// Build the Axum API + SPA router with an explicit static assets directory.
 pub fn build_router_with_static_dir(state: AppState, static_dir: PathBuf) -> Router {
     let index_file = static_dir.join("index.html");
@@ -93,7 +127,9 @@ pub fn build_router_with_static_dir(state: AppState, static_dir: PathBuf) -> Rou
         .route("/api/chat", post(chat_handler))
         .route("/api/settings", get(get_settings).put(put_settings))
         .route("/api/settings/", put(put_settings))
+        .route("/api/settings/test", post(test_settings_handler))
         .route("/api/{*rest}", any(api_not_found))
+        .layer(cors_layer())
         .with_state(state)
         .fallback_service(spa)
 }
@@ -467,6 +503,132 @@ async fn get_settings(State(state): State<AppState>) -> Json<PublicSettings> {
     Json(guard.to_public())
 }
 
+#[derive(Deserialize)]
+struct TestConnectionRequest {
+    target: String,
+    #[serde(default)]
+    chat: Option<ProviderUpdate<ChatProviderKind>>,
+    #[serde(default)]
+    embedding: Option<ProviderUpdate<EmbeddingProviderKind>>,
+}
+
+#[derive(Serialize)]
+struct TestConnectionResponse {
+    ok: bool,
+    message: String,
+}
+
+fn friendly_provider_error(raw: &str, base_url: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("http 401") || lower.contains("http 403") {
+        return "API key was rejected. Double-check your key in Settings.".to_string();
+    }
+    if lower.contains("http 404") {
+        return "Model or endpoint not found. Check the selected model name.".to_string();
+    }
+    if lower.contains("http 429") {
+        return "Rate limit or quota reached on this provider account.".to_string();
+    }
+    if base_url.contains("11434")
+        && (lower.contains("connect") || lower.contains("refused") || lower.contains("failed"))
+    {
+        return format!("Could not reach Ollama at {base_url}. Make sure Ollama is running.");
+    }
+    if lower.contains("api key is required") {
+        return "An API key is required for this provider.".to_string();
+    }
+    raw.chars().take(240).collect()
+}
+
+async fn test_settings_handler(
+    State(state): State<AppState>,
+    Json(req): Json<TestConnectionRequest>,
+) -> Result<Json<TestConnectionResponse>, ApiError> {
+    let mut effective = state.settings.read().await.clone();
+    effective.apply_update(SettingsUpdate {
+        notes_dir: None,
+        chat: req.chat,
+        embedding: req.embedding,
+    });
+
+    match req.target.as_str() {
+        "chat" => {
+            let prompt = vec![Message::user("Reply with ok.")];
+            let res = tokio::time::timeout(Duration::from_secs(20), async {
+                let mut stream = state
+                    .llm
+                    .stream_chat(&effective.chat, &prompt, &[])
+                    .await?;
+                while let Some(item) = stream.next().await {
+                    match item? {
+                        StreamChunk::Delta(_)
+                        | StreamChunk::ToolCall(_)
+                        | StreamChunk::Done => return Ok::<(), anyhow::Error>(()),
+                    }
+                }
+                Ok(())
+            })
+            .await;
+
+            match res {
+                Ok(Ok(())) => Ok(Json(TestConnectionResponse {
+                    ok: true,
+                    message: format!("Connected to {}.", effective.chat.model),
+                })),
+                Ok(Err(err)) => Ok(Json(TestConnectionResponse {
+                    ok: false,
+                    message: friendly_provider_error(&err.to_string(), &effective.chat.base_url),
+                })),
+                Err(_) => Ok(Json(TestConnectionResponse {
+                    ok: false,
+                    message: "Connection timed out after 20 seconds.".to_string(),
+                })),
+            }
+        }
+        "embedding" => {
+            if effective.embedding.provider == EmbeddingProviderKind::None {
+                return Ok(Json(TestConnectionResponse {
+                    ok: true,
+                    message: "Built-in offline search is active (no API key needed).".to_string(),
+                }));
+            }
+            let inputs = vec!["connection test".to_string()];
+            let res = tokio::time::timeout(
+                Duration::from_secs(20),
+                state.embedder.embed(&effective.embedding, &inputs),
+            )
+            .await;
+
+            match res {
+                Ok(Ok(vecs)) => {
+                    let dims = vecs.first().map_or(0, Vec::len);
+                    Ok(Json(TestConnectionResponse {
+                        ok: true,
+                        message: format!(
+                            "Connected to {} ({dims}-dim embeddings).",
+                            effective.embedding.model
+                        ),
+                    }))
+                }
+                Ok(Err(err)) => Ok(Json(TestConnectionResponse {
+                    ok: false,
+                    message: friendly_provider_error(
+                        &err.to_string(),
+                        &effective.embedding.base_url,
+                    ),
+                })),
+                Err(_) => Ok(Json(TestConnectionResponse {
+                    ok: false,
+                    message: "Embedding connection timed out after 20 seconds.".to_string(),
+                })),
+            }
+        }
+        _ => Err(ApiError::bad_request(
+            "target must be 'chat' or 'embedding'",
+        )),
+    }
+}
+
 async fn put_settings(
     State(state): State<AppState>,
     Json(update): Json<SettingsUpdate>,
@@ -826,6 +988,138 @@ mod tests {
             .await
             .unwrap();
         assert!(search_after_del["hits"].as_array().unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn cors_allows_tauri_and_test_endpoint_checks_providers() {
+        struct StubLlm;
+        impl LlmClient for StubLlm {
+            fn stream_chat<'a>(
+                &'a self,
+                config: &'a crate::settings::ChatProviderConfig,
+                _messages: &'a [Message],
+                _tools: &'a [crate::llm::ToolDef],
+            ) -> crate::llm::BoxFuture<'a, anyhow::Result<crate::llm::LlmStream>> {
+                let model = config.model.clone();
+                Box::pin(async move {
+                    if model == "bad-key" {
+                        return Err(anyhow::anyhow!("chat provider returned HTTP 401: bad key"));
+                    }
+                    let s = futures_util::stream::iter([
+                        Ok(StreamChunk::Delta("ok".into())),
+                        Ok(StreamChunk::Done),
+                    ]);
+                    Ok(Box::pin(s) as crate::llm::LlmStream)
+                })
+            }
+        }
+
+        struct StubEmbedder;
+        impl EmbeddingClient for StubEmbedder {
+            fn embed<'a>(
+                &'a self,
+                _config: &'a crate::settings::EmbeddingProviderConfig,
+                _inputs: &'a [String],
+            ) -> crate::llm::BoxFuture<'a, anyhow::Result<Vec<Vec<f32>>>> {
+                Box::pin(async move { Ok(vec![vec![0.1, 0.2, 0.3]]) })
+            }
+        }
+
+        let base = temp_dir("cors-and-test");
+        let state = AppState::from_data_dir_with_clients(
+            &base,
+            Arc::new(StubLlm),
+            Arc::new(StubEmbedder),
+        )
+        .unwrap();
+        let router = build_router(state);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        let url = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        // CORS allows tauri://localhost
+        let tauri_res = client
+            .get(format!("{url}/api/health"))
+            .header("Origin", "tauri://localhost")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            tauri_res
+                .headers()
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("tauri://localhost")
+        );
+
+        // CORS blocks external origin
+        let evil_res = client
+            .get(format!("{url}/api/health"))
+            .header("Origin", "https://evil.example")
+            .send()
+            .await
+            .unwrap();
+        assert!(evil_res.headers().get("access-control-allow-origin").is_none());
+
+        // Test chat success
+        let ok_chat: serde_json::Value = client
+            .post(format!("{url}/api/settings/test"))
+            .json(&serde_json::json!({
+                "target": "chat",
+                "chat": { "model": "gpt-4o-mini" }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(ok_chat["ok"], true);
+
+        // Test chat friendly 401 message
+        let bad_chat: serde_json::Value = client
+            .post(format!("{url}/api/settings/test"))
+            .json(&serde_json::json!({
+                "target": "chat",
+                "chat": { "model": "bad-key" }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(bad_chat["ok"], false);
+        assert!(bad_chat["message"]
+            .as_str()
+            .unwrap()
+            .contains("API key was rejected"));
+
+        // Test embedding success
+        let ok_emb: serde_json::Value = client
+            .post(format!("{url}/api/settings/test"))
+            .json(&serde_json::json!({
+                "target": "embedding",
+                "embedding": {
+                    "provider": "openai_compatible",
+                    "base_url": "https://api.openai.com/v1",
+                    "model": "text-embedding-3-small"
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(ok_emb["ok"], true);
+        assert!(ok_emb["message"].as_str().unwrap().contains("3-dim"));
 
         let _ = std::fs::remove_dir_all(&base);
     }
