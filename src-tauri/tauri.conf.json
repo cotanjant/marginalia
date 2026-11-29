@@ -4,9 +4,9 @@
   "version": "0.1.0",
   "identifier": "com.marginalia.desktop",
   "build": {
-    "beforeDevCommand": "npm run dev",
+    "beforeDevCommand": "node -e \"const f=require('fs'),c=require('child_process');c.execSync('npm run dev',{cwd:f.existsSync('frontend/package.json')?'frontend':f.existsSync('../frontend/package.json')?'../frontend':'.',stdio:'inherit'})\"",
     "devUrl": "http://localhost:5173",
-    "beforeBuildCommand": "npm run build",
+    "beforeBuildCommand": "node -e \"const f=require('fs'),c=require('child_process');c.execSync('npm run build',{cwd:f.existsSync('frontend/package.json')?'frontend':f.existsSync('../frontend/package.json')?'../frontend':'.',stdio:'inherit'})\"",
     "frontendDist": "../frontend/dist"
   },
   "app": {

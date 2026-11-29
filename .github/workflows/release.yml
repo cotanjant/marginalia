@@ -4,11 +4,6 @@ on:
   push:
     branches:
       - main
-    paths-ignore:
-      - 'README.md'
-      - 'deps.md'
-      - 'AGENTS.md'
-      - '.github/**'
   workflow_dispatch:
     inputs:
       bump:
@@ -27,7 +22,7 @@ permissions:
 
 jobs:
   bump-version:
-    if: "!startsWith(github.event.head_commit.message, 'chore(release):') && !contains(github.event.head_commit.message, '[skip release]')"
+    if: github.event_name == 'workflow_dispatch' || (!startsWith(github.event.head_commit.message, 'chore(release):') && !contains(github.event.head_commit.message, '[skip release]'))
     runs-on: ubuntu-22.04
     outputs:
       version: ${{ steps.bump.outputs.version }}
