@@ -3,15 +3,19 @@ import {
   AgentEvent,
   ChatHistoryItem,
   Citation,
+  NoteConflictError,
   NoteDocument,
   NoteMeta,
   PublicSettings,
   SearchHit,
+  createNote,
+  deleteNote,
   getSettings,
   listNotes,
   putSettings,
   readNote,
   reindexNotes,
+  saveNote,
   searchNotes,
   streamChat,
   SettingsUpdate,
@@ -38,6 +42,7 @@ interface ChatTurn {
 }
 
 type MobilePane = 'notes' | 'viewer' | 'chat';
+type ViewMode = 'read' | 'edit' | 'split';
 
 export function App() {
   const [settings, setSettings] = useState<PublicSettings | null>(null);
@@ -45,6 +50,17 @@ export function App() {
   const [notes, setNotes] = useState<NoteMeta[]>([]);
   const [activeNote, setActiveNote] = useState<NoteDocument | null>(null);
   const [targetHeading, setTargetHeading] = useState<string | null>(null);
+
+  const [viewMode, setViewMode] = useState<ViewMode>('read');
+  const [draftContent, setDraftContent] = useState('');
+  const [savingNote, setSavingNote] = useState(false);
+  const [conflictError, setConflictError] = useState<string | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [deletingNote, setDeletingNote] = useState(false);
+
+  const [creatingNote, setCreatingNote] = useState(false);
+  const [newNotePath, setNewNotePath] = useState('');
+  const [creatingBusy, setCreatingBusy] = useState(false);
 
   const [searchQuery, setSearchQuery] = useState('');
   const [searchHits, setSearchHits] = useState<SearchHit[] | null>(null);
@@ -60,6 +76,23 @@ export function App() {
   const [chatBusy, setChatBusy] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
 
+  const isDirty = activeNote !== null && draftContent !== activeNote.content;
+
+  useEffect(() => {
+    if (!statusNotice) return;
+    const timer = window.setTimeout(() => setStatusNotice(null), 4000);
+    return () => window.clearTimeout(timer);
+  }, [statusNotice]);
+
+  useEffect(() => {
+    if (!isDirty) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [isDirty]);
+
   const loadWorkspace = useCallback(async () => {
     const [cfg, list] = await Promise.all([getSettings(), listNotes()]);
     setSettings(cfg);
@@ -68,6 +101,7 @@ export function App() {
     if (list.notes.length > 0 && !activeNote) {
       const doc = await readNote(list.notes[0].id);
       setActiveNote(doc);
+      setDraftContent(doc.content);
     }
   }, [activeNote]);
 
@@ -98,14 +132,107 @@ export function App() {
     return () => window.clearTimeout(timer);
   }, [searchQuery]);
 
-  const openNote = async (noteId: string, heading?: string) => {
+  const openNote = async (noteId: string, heading?: string, force = false) => {
+    if (!force && isDirty && activeNote?.id !== noteId) {
+      if (!window.confirm('You have unsaved changes. Discard them and switch notes?')) {
+        return;
+      }
+    }
     try {
       const doc = await readNote(noteId);
       setActiveNote(doc);
+      setDraftContent(doc.content);
+      setConflictError(null);
+      setConfirmDelete(false);
       setTargetHeading(heading ?? null);
       setMobilePane('viewer');
     } catch (err) {
       setStatusNotice(err instanceof Error ? err.message : `Could not open ${noteId}`);
+    }
+  };
+
+  const handleSaveNote = async (overwrite = false) => {
+    if (!activeNote || savingNote) return;
+    setSavingNote(true);
+    setConflictError(null);
+    try {
+      const saved = await saveNote(
+        activeNote.id,
+        draftContent,
+        overwrite ? undefined : activeNote.content_hash,
+      );
+      setActiveNote(saved);
+      setDraftContent(saved.content);
+      const list = await listNotes();
+      setNotes(list.notes);
+      setStatusNotice('Saved and indexed.');
+    } catch (err) {
+      if (err instanceof NoteConflictError) {
+        setConflictError(err.message);
+      } else {
+        setStatusNotice(err instanceof Error ? err.message : 'Failed to save note');
+      }
+    } finally {
+      setSavingNote(false);
+    }
+  };
+
+  const handleCreateNote = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = newNotePath.trim();
+    if (!trimmed || creatingBusy) return;
+    if (isDirty && !window.confirm('Discard unsaved changes in the current note?')) {
+      return;
+    }
+    const normalized = trimmed.toLowerCase().endsWith('.md') ? trimmed : `${trimmed}.md`;
+    const fileStem = (normalized.split('/').pop() ?? 'Untitled').replace(/\.md$/i, '');
+    const initialTitle = fileStem.replace(/[-_]+/g, ' ').trim() || 'Untitled';
+    setCreatingBusy(true);
+    try {
+      const created = await createNote(normalized, `# ${initialTitle}\n\n`);
+      const list = await listNotes();
+      setNotes(list.notes);
+      setActiveNote(created);
+      setDraftContent(created.content);
+      setConflictError(null);
+      setConfirmDelete(false);
+      setTargetHeading(null);
+      setViewMode('edit');
+      setMobilePane('viewer');
+      setCreatingNote(false);
+      setNewNotePath('');
+      setStatusNotice(`Created ${created.id}.`);
+    } catch (err) {
+      setStatusNotice(err instanceof Error ? err.message : 'Failed to create note');
+    } finally {
+      setCreatingBusy(false);
+    }
+  };
+
+  const handleDeleteNote = async () => {
+    if (!activeNote || deletingNote) return;
+    setDeletingNote(true);
+    const deletedId = activeNote.id;
+    try {
+      await deleteNote(deletedId);
+      const list = await listNotes();
+      setNotes(list.notes);
+      setConfirmDelete(false);
+      setConflictError(null);
+      setViewMode('read');
+      if (list.notes.length > 0) {
+        const nextDoc = await readNote(list.notes[0].id);
+        setActiveNote(nextDoc);
+        setDraftContent(nextDoc.content);
+      } else {
+        setActiveNote(null);
+        setDraftContent('');
+      }
+      setStatusNotice(`Deleted ${deletedId}.`);
+    } catch (err) {
+      setStatusNotice(err instanceof Error ? err.message : 'Failed to delete note');
+    } finally {
+      setDeletingNote(false);
     }
   };
 
@@ -118,10 +245,14 @@ export function App() {
     if (list.notes.length > 0) {
       const doc = await readNote(list.notes[0].id);
       setActiveNote(doc);
+      setDraftContent(doc.content);
       setTargetHeading(null);
     } else {
       setActiveNote(null);
+      setDraftContent('');
     }
+    setConflictError(null);
+    setConfirmDelete(false);
     setStatusNotice('Settings saved and notes indexed.');
   };
 
@@ -310,7 +441,42 @@ export function App() {
         >
           <div className="pane-header">
             <h2 id="sidebar-heading">Notes</h2>
+            {configured && (
+              <button
+                type="button"
+                className="btn btn--secondary btn--compact"
+                onClick={() => {
+                  setCreatingNote((v) => !v);
+                  setNewNotePath('');
+                }}
+              >
+                {creatingNote ? 'Cancel' : 'New note'}
+              </button>
+            )}
           </div>
+
+          {creatingNote && (
+            <form className="new-note-form" onSubmit={handleCreateNote}>
+              <label htmlFor="new-note-input">New note path</label>
+              <div className="input-action-row">
+                <input
+                  id="new-note-input"
+                  type="text"
+                  value={newNotePath}
+                  onChange={(e) => setNewNotePath(e.target.value)}
+                  placeholder="folder/note.md"
+                  autoComplete="off"
+                />
+                <button
+                  type="submit"
+                  className="btn btn--primary btn--compact"
+                  disabled={!newNotePath.trim() || creatingBusy}
+                >
+                  {creatingBusy ? 'Creating…' : 'Create'}
+                </button>
+              </div>
+            </form>
+          )}
 
           <div className="search-box">
             <label htmlFor="note-search-input">Search notes</label>
@@ -377,19 +543,117 @@ export function App() {
           </div>
         </section>
 
-        {/* Column 2: Markdown Viewer */}
+        {/* Column 2: Markdown Viewer & Editor */}
         <section
           className={`pane pane--viewer ${mobilePane === 'viewer' ? 'is-visible' : ''}`}
           aria-labelledby="viewer-heading"
         >
           <div className="pane-header">
-            <h2 id="viewer-heading">{activeNote ? activeNote.id : 'Note reader'}</h2>
-            {activeNote && activeNote.headings.length > 0 && (
-              <span className="heading-count">{activeNote.headings.length} headings</span>
+            <div className="viewer-title-group">
+              <h2 id="viewer-heading">{activeNote ? activeNote.id : 'Note reader'}</h2>
+              {isDirty && <span className="dirty-pill">Unsaved</span>}
+            </div>
+
+            {activeNote && (
+              <div className="viewer-controls">
+                <div className="mode-switch" role="group" aria-label="Editor view mode">
+                  {(['read', 'edit', 'split'] as const).map((mode) => (
+                    <button
+                      key={mode}
+                      type="button"
+                      className={`mode-btn ${viewMode === mode ? 'is-active' : ''}`}
+                      aria-pressed={viewMode === mode}
+                      onClick={() => setViewMode(mode)}
+                    >
+                      {mode === 'read' ? 'Read' : mode === 'edit' ? 'Edit' : 'Split'}
+                    </button>
+                  ))}
+                </div>
+
+                {isDirty && (
+                  <>
+                    <button
+                      type="button"
+                      className="btn btn--secondary btn--compact"
+                      onClick={() => {
+                        setDraftContent(activeNote.content);
+                        setConflictError(null);
+                      }}
+                      disabled={savingNote}
+                    >
+                      Discard
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn--primary btn--compact"
+                      onClick={() => void handleSaveNote(false)}
+                      disabled={savingNote}
+                    >
+                      {savingNote ? 'Saving…' : 'Save note'}
+                    </button>
+                  </>
+                )}
+
+                <button
+                  type="button"
+                  className="btn btn--secondary btn--compact"
+                  onClick={() => setConfirmDelete((v) => !v)}
+                  disabled={deletingNote}
+                >
+                  Delete
+                </button>
+              </div>
             )}
           </div>
 
-          {activeNote && activeNote.headings.length > 1 && (
+          {confirmDelete && activeNote && (
+            <div className="delete-confirm-bar" role="alert">
+              <span>Delete {activeNote.id} from disk?</span>
+              <div className="viewer-controls">
+                <button
+                  type="button"
+                  className="btn btn--secondary btn--compact"
+                  onClick={() => setConfirmDelete(false)}
+                  disabled={deletingNote}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="btn btn--danger btn--compact"
+                  onClick={() => void handleDeleteNote()}
+                  disabled={deletingNote}
+                >
+                  {deletingNote ? 'Deleting…' : 'Confirm delete'}
+                </button>
+              </div>
+            </div>
+          )}
+
+          {conflictError && activeNote && (
+            <div className="conflict-bar" role="alert">
+              <span>{conflictError}</span>
+              <div className="viewer-controls">
+                <button
+                  type="button"
+                  className="btn btn--secondary btn--compact"
+                  onClick={() => void openNote(activeNote.id, undefined, true)}
+                >
+                  Reload from disk
+                </button>
+                <button
+                  type="button"
+                  className="btn btn--primary btn--compact"
+                  onClick={() => void handleSaveNote(true)}
+                  disabled={savingNote}
+                >
+                  Overwrite anyway
+                </button>
+              </div>
+            </div>
+          )}
+
+          {activeNote && viewMode === 'read' && activeNote.headings.length > 1 && (
             <div className="outline-bar" aria-label="Headings in note">
               {activeNote.headings.map((h, i) => (
                 <button
@@ -404,16 +668,61 @@ export function App() {
             </div>
           )}
 
-          <div className="pane-scroll viewer-scroll">
-            {activeNote ? (
-              <MarkdownView content={activeNote.content} highlightHeading={targetHeading} />
-            ) : (
+          <div
+            className={`pane-scroll viewer-scroll ${
+              activeNote && viewMode !== 'read' ? 'viewer-scroll--editing' : ''
+            }`}
+          >
+            {!activeNote ? (
               <div className="empty-state">
                 <p>
                   {configured
-                    ? 'Choose a note from the sidebar or click a citation chip to inspect it here.'
+                    ? 'Choose a note from the sidebar, create a new note, or click a citation chip.'
                     : 'Configure your Markdown folder and chat provider in Settings to begin.'}
                 </p>
+              </div>
+            ) : viewMode === 'read' ? (
+              <MarkdownView content={activeNote.content} highlightHeading={targetHeading} />
+            ) : viewMode === 'edit' ? (
+              <div className="editor-wrap">
+                <label className="sr-only" htmlFor="note-editor-textarea">
+                  Markdown note content
+                </label>
+                <textarea
+                  id="note-editor-textarea"
+                  className="note-editor"
+                  value={draftContent}
+                  onChange={(e) => setDraftContent(e.target.value)}
+                  onKeyDown={(e) => {
+                    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+                      e.preventDefault();
+                      if (isDirty) void handleSaveNote(false);
+                    }
+                  }}
+                />
+              </div>
+            ) : (
+              <div className="split-editor">
+                <div className="editor-wrap">
+                  <label className="sr-only" htmlFor="note-editor-textarea">
+                    Markdown note content
+                  </label>
+                  <textarea
+                    id="note-editor-textarea"
+                    className="note-editor"
+                    value={draftContent}
+                    onChange={(e) => setDraftContent(e.target.value)}
+                    onKeyDown={(e) => {
+                      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+                        e.preventDefault();
+                        if (isDirty) void handleSaveNote(false);
+                      }
+                    }}
+                  />
+                </div>
+                <div className="split-preview">
+                  <MarkdownView content={draftContent} highlightHeading={targetHeading} />
+                </div>
               </div>
             )}
           </div>

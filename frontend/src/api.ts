@@ -19,6 +19,14 @@ export interface NoteDocument {
   title: string;
   content: string;
   headings: string[];
+  content_hash: string;
+}
+
+export class NoteConflictError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'NoteConflictError';
+  }
 }
 
 export interface SearchHit {
@@ -130,13 +138,58 @@ export async function listNotes(): Promise<NotesListResponse> {
   return parseJsonOrThrow<NotesListResponse>(res);
 }
 
-export async function readNote(noteId: string): Promise<NoteDocument> {
-  const encoded = noteId
+function encodeNotePath(noteId: string): string {
+  return noteId
     .split('/')
     .map((seg) => encodeURIComponent(seg))
     .join('/');
-  const res = await fetch(`/api/notes/${encoded}`);
+}
+
+export async function readNote(noteId: string): Promise<NoteDocument> {
+  const res = await fetch(`/api/notes/${encodeNotePath(noteId)}`);
   return parseJsonOrThrow<NoteDocument>(res);
+}
+
+export async function createNote(id: string, content: string): Promise<NoteDocument> {
+  const res = await fetch('/api/notes', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id, content }),
+  });
+  return parseJsonOrThrow<NoteDocument>(res);
+}
+
+export async function saveNote(
+  id: string,
+  content: string,
+  expectedHash?: string,
+): Promise<NoteDocument> {
+  const res = await fetch(`/api/notes/${encodeNotePath(id)}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      content,
+      ...(expectedHash !== undefined ? { expected_hash: expectedHash } : {}),
+    }),
+  });
+  if (res.status === 409) {
+    let msg = 'Note was modified externally on disk.';
+    try {
+      const body = (await res.json()) as { error?: string };
+      if (body.error) msg = body.error;
+    } catch {
+      // keep default message
+    }
+    throw new NoteConflictError(msg);
+  }
+  return parseJsonOrThrow<NoteDocument>(res);
+}
+
+export async function deleteNote(id: string): Promise<void> {
+  const res = await fetch(`/api/notes/${encodeNotePath(id)}`, {
+    method: 'DELETE',
+  });
+  await parseJsonOrThrow<{ deleted: string }>(res);
 }
 
 export async function searchNotes(query: string, limit = 15): Promise<SearchHit[]> {
