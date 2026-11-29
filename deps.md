@@ -20,3 +20,8 @@ All crate versions in `Cargo.toml` are pinned with `=`. Note: `cargo-audit` and 
 - **`rusqlite = { version = "=0.43.0", features = ["bundled"] }`** — Embedded SQLite driver compiling SQLite from source with FTS5 enabled out of the box via `bundled`, eliminating external system SQLite version skew. Actively maintained (`docs.rs/rusqlite/0.43.0`).
 - **`futures-util = "=0.3.34"`** — Provides `Stream` / `StreamExt` combinators for adapting async `reqwest` byte chunks and `mpsc` receivers into Axum SSE streams (already present in the dependency graph via `axum`/`reqwest`). Actively maintained (`docs.rs/futures-util`).
 - **`tower-http = { version = "=0.7.1", features = ["fs", "cors"] }`** — Provides `ServeDir` and `ServeFile` (`fs` feature) to serve the built `frontend/dist` SPA from the single Axum binary in production, plus `cors` for local dev flexibility. Actively maintained (`docs.rs/tower-http/0.7.1`).
+
+### Desktop Wrapper (`src-tauri/Cargo.toml`)
+- **`tauri = "=2.13.0"`** — Cross-platform desktop WebView shell (`wry` / `webkit2gtk`) embedding the Marginalia loopback Axum backend and `frontend/dist` UI into a single desktop executable. Actively maintained (`docs.rs/tauri`).
+- **`tauri-plugin-dialog = { version = "=2.8.4", default-features = false, features = ["xdg-portal"] }`** — Native OS folder-picker dialog for choosing the Markdown notes folder without typing paths; uses `xdg-portal` on Linux to avoid `gtk-sys` version conflicts with `tauri` 2.13. Actively maintained (`docs.rs/tauri-plugin-dialog`).
+- **`tauri-build = "=2.8.0"`** — Compile-time Tauri v2 context/icon/capability generator (`build.rs`). Actively maintained (`docs.rs/tauri-build`).

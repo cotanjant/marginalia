@@ -77,6 +77,12 @@ pub fn build_router(state: AppState) -> Router {
     build_router_with_static_dir(state, PathBuf::from("frontend/dist"))
 }
 
+/// Serve the Marginalia API + static UI on an already-bound loopback listener.
+pub async fn serve(listener: tokio::net::TcpListener, state: AppState) -> anyhow::Result<()> {
+    axum::serve(listener, build_router(state)).await?;
+    Ok(())
+}
+
 fn is_allowed_local_origin(origin: &HeaderValue) -> bool {
     let Ok(s) = origin.to_str() else {
         return false;

@@ -1,0 +1,16 @@
+[workspace]
+
+[package]
+name = "marginalia-desktop"
+version = "0.1.0"
+edition = "2024"
+description = "Desktop wrapper for Marginalia local-first Markdown notes & RAG"
+
+[dependencies]
+marginalia = { path = ".." }
+tauri = { version = "=2.13.0", features = [] }
+tauri-plugin-dialog = { version = "=2.8.4", default-features = false, features = ["xdg-portal"] }
+tokio = { version = "=1.54.1", features = ["full"] }
+
+[build-dependencies]
+tauri-build = { version = "=2.8.0", features = [] }
