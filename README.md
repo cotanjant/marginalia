@@ -1,5 +1,7 @@
 # Marginalia
 
+[![Release Marginalia](https://github.com/cotanjant/marginalia/actions/workflows/release.yml/badge.svg)](https://github.com/cotanjant/marginalia/actions/workflows/release.yml)
+
 Local-first Markdown notes viewer & editor with a cited, read-only RAG research agent.
 
 - **Desktop App:** Tauri v2 (`src-tauri/`) packaging the UI and loopback server into a single native executable/installer with an OS folder picker
