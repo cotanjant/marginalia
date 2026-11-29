@@ -10,7 +10,7 @@ use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post, put};
+use axum::routing::{any, get, post, put};
 use axum::Router;
 use futures_util::stream::Stream;
 use serde::{Deserialize, Serialize};
@@ -19,6 +19,7 @@ use std::convert::Infallible;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::{RwLock, mpsc};
+use tower_http::services::{ServeDir, ServeFile};
 
 /// Shared application state injected into Axum handlers.
 #[derive(Clone)]
@@ -65,8 +66,16 @@ impl AppState {
     }
 }
 
-/// Build the Axum API router.
+/// Build the Axum API + SPA router serving `frontend/dist` in production.
 pub fn build_router(state: AppState) -> Router {
+    build_router_with_static_dir(state, PathBuf::from("frontend/dist"))
+}
+
+/// Build the Axum API + SPA router with an explicit static assets directory.
+pub fn build_router_with_static_dir(state: AppState, static_dir: PathBuf) -> Router {
+    let index_file = static_dir.join("index.html");
+    let spa = ServeDir::new(static_dir).fallback(ServeFile::new(index_file));
+
     Router::new()
         .route("/api/health", get(health))
         .route("/api/notes", get(list_notes_handler))
@@ -76,7 +85,13 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/chat", post(chat_handler))
         .route("/api/settings", get(get_settings).put(put_settings))
         .route("/api/settings/", put(put_settings))
+        .route("/api/{*rest}", any(api_not_found))
         .with_state(state)
+        .fallback_service(spa)
+}
+
+async fn api_not_found() -> ApiError {
+    ApiError::not_found("API endpoint not found")
 }
 
 #[derive(Serialize)]
@@ -546,6 +561,41 @@ mod tests {
             .unwrap();
         assert_eq!(reindex_json["indexed"], 0);
         assert_eq!(reindex_json["skipped"], 1);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn serves_spa_static_index_on_fallback() {
+        let base = temp_dir("spa-static");
+        let data_dir = base.join("data");
+        let dist_dir = base.join("dist");
+        std::fs::create_dir_all(&dist_dir).unwrap();
+        std::fs::write(
+            dist_dir.join("index.html"),
+            "<!doctype html><html><body>Marginalia SPA</body></html>",
+        )
+        .unwrap();
+
+        let state = AppState::from_data_dir(&data_dir).unwrap();
+        let router = build_router_with_static_dir(state, dist_dir);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+
+        let client = reqwest::Client::new();
+        let root_res = client.get(format!("http://{addr}/")).send().await.unwrap();
+        assert_eq!(root_res.status(), 200);
+        assert!(root_res.text().await.unwrap().contains("Marginalia SPA"));
+
+        let health_res = client
+            .get(format!("http://{addr}/api/health"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(health_res.status(), 200);
 
         let _ = std::fs::remove_dir_all(&base);
     }
