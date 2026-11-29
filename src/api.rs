@@ -1,12 +1,13 @@
+use crate::index::{NoteIndex, ReindexReport, SearchHit};
 use crate::notes::{self, NoteDocument, NoteError, NoteMeta};
 use crate::settings::{PublicSettings, Settings, SettingsStore, SettingsUpdate};
 use axum::Json;
-use axum::extract::{Path as AxumPath, State};
+use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, put};
+use axum::routing::{get, post, put};
 use axum::Router;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::RwLock;
@@ -16,16 +17,25 @@ use tokio::sync::RwLock;
 pub struct AppState {
     pub settings: Arc<RwLock<Settings>>,
     pub settings_store: Arc<SettingsStore>,
+    pub index: NoteIndex,
 }
 
 impl AppState {
-    /// Initialize state by loading settings from `<data_dir>/config.json`.
+    /// Initialize state by loading settings from `<data_dir>/config.json` and opening SQLite index.
     pub fn from_data_dir(data_dir: impl AsRef<std::path::Path>) -> anyhow::Result<Self> {
-        let store = SettingsStore::new(data_dir);
+        let store = SettingsStore::new(&data_dir);
         let settings = store.load()?;
+        let index = NoteIndex::open(&data_dir)?;
+        if let Some(ref dir) = settings.notes_dir {
+            let path = PathBuf::from(dir);
+            if path.is_dir() {
+                let _ = index.reindex_notes(&path, None);
+            }
+        }
         Ok(Self {
             settings: Arc::new(RwLock::new(settings)),
             settings_store: Arc::new(store),
+            index,
         })
     }
 }
@@ -36,6 +46,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/health", get(health))
         .route("/api/notes", get(list_notes_handler))
         .route("/api/notes/{*id}", get(read_note_handler))
+        .route("/api/search", get(search_handler))
+        .route("/api/reindex", post(reindex_handler))
         .route("/api/settings", get(get_settings).put(put_settings))
         .route("/api/settings/", put(put_settings))
         .with_state(state)
@@ -152,6 +164,52 @@ async fn read_note_handler(
     Ok(Json(doc))
 }
 
+#[derive(Deserialize)]
+struct SearchParams {
+    q: String,
+    limit: Option<usize>,
+}
+
+#[derive(Serialize)]
+struct SearchResponse {
+    hits: Vec<SearchHit>,
+}
+
+async fn search_handler(
+    State(state): State<AppState>,
+    Query(params): Query<SearchParams>,
+) -> Result<Json<SearchResponse>, ApiError> {
+    let index = state.index.clone();
+    let q = params.q;
+    let limit = params.limit.unwrap_or(10);
+    let hits = tokio::task::spawn_blocking(move || index.search(&q, limit, None))
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    Ok(Json(SearchResponse { hits }))
+}
+
+async fn reindex_handler(State(state): State<AppState>) -> Result<Json<ReindexReport>, ApiError> {
+    let notes_dir = state
+        .settings
+        .read()
+        .await
+        .notes_dir
+        .clone()
+        .ok_or_else(|| ApiError::bad_request("notes_dir is not configured in settings"))?;
+
+    let index = state.index.clone();
+    let report = tokio::task::spawn_blocking(move || {
+        index.reindex_notes(PathBuf::from(notes_dir).as_path(), None)
+    })
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?
+    .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    Ok(Json(report))
+}
+
 async fn get_settings(State(state): State<AppState>) -> Json<PublicSettings> {
     let guard = state.settings.read().await;
     Json(guard.to_public())
@@ -171,15 +229,29 @@ async fn put_settings(
         }
     }
 
-    let mut guard = state.settings.write().await;
-    let mut next = guard.clone();
-    next.apply_update(update);
-    state
-        .settings_store
-        .save(&next)
+    let (public, notes_dir) = {
+        let mut guard = state.settings.write().await;
+        let mut next = guard.clone();
+        next.apply_update(update);
+        state
+            .settings_store
+            .save(&next)
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+        *guard = next;
+        (guard.to_public(), guard.notes_dir.clone())
+    };
+
+    if let Some(dir) = notes_dir {
+        let index = state.index.clone();
+        tokio::task::spawn_blocking(move || {
+            index.reindex_notes(PathBuf::from(dir).as_path(), None)
+        })
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?
         .map_err(|e| ApiError::internal(e.to_string()))?;
-    *guard = next;
-    Ok(Json(guard.to_public()))
+    }
+
+    Ok(Json(public))
 }
 
 #[cfg(test)]
@@ -329,6 +401,30 @@ mod tests {
                 .unwrap();
             assert_eq!(sym.status(), 400);
         }
+
+        // Search works immediately after put_settings triggered reindex
+        let search_json: serde_json::Value = client
+            .get(format!("{url}/api/search?q=World"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(search_json["hits"].as_array().unwrap().len(), 1);
+        assert_eq!(search_json["hits"][0]["note_id"], "sub/hello.md");
+
+        // Explicit reindex skips unchanged note
+        let reindex_json: serde_json::Value = client
+            .post(format!("{url}/api/reindex"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(reindex_json["indexed"], 0);
+        assert_eq!(reindex_json["skipped"], 1);
 
         let _ = std::fs::remove_dir_all(&base);
     }
