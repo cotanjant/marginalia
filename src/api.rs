@@ -78,8 +78,16 @@ pub fn build_router_with_static_dir(state: AppState, static_dir: PathBuf) -> Rou
 
     Router::new()
         .route("/api/health", get(health))
-        .route("/api/notes", get(list_notes_handler))
-        .route("/api/notes/{*id}", get(read_note_handler))
+        .route(
+            "/api/notes",
+            get(list_notes_handler).post(create_note_handler),
+        )
+        .route(
+            "/api/notes/{*id}",
+            get(read_note_handler)
+                .put(update_note_handler)
+                .delete(delete_note_handler),
+        )
         .route("/api/search", get(search_handler))
         .route("/api/reindex", post(reindex_handler))
         .route("/api/chat", post(chat_handler))
@@ -120,6 +128,13 @@ impl ApiError {
         }
     }
 
+    fn conflict(msg: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            message: msg.into(),
+        }
+    }
+
     fn internal(msg: impl Into<String>) -> Self {
         Self {
             status: StatusCode::INTERNAL_SERVER_ERROR,
@@ -133,6 +148,7 @@ impl From<NoteError> for ApiError {
         match err {
             NoteError::InvalidPath(msg) => ApiError::bad_request(msg),
             NoteError::NotFound(msg) => ApiError::not_found(msg),
+            NoteError::Conflict(msg) | NoteError::AlreadyExists(msg) => ApiError::conflict(msg),
             NoteError::Internal(err) => ApiError::internal(err.to_string()),
         }
     }
@@ -203,6 +219,100 @@ async fn read_note_handler(
     .map_err(|e| ApiError::internal(e.to_string()))??;
 
     Ok(Json(doc))
+}
+
+#[derive(Deserialize)]
+struct CreateNoteRequest {
+    id: String,
+    content: String,
+}
+
+async fn create_note_handler(
+    State(state): State<AppState>,
+    Json(req): Json<CreateNoteRequest>,
+) -> Result<(StatusCode, Json<NoteDocument>), ApiError> {
+    let notes_dir = state
+        .settings
+        .read()
+        .await
+        .notes_dir
+        .clone()
+        .ok_or_else(|| ApiError::bad_request("notes_dir is not configured in settings"))?;
+
+    let dir_for_write = notes_dir.clone();
+    let doc = tokio::task::spawn_blocking(move || {
+        notes::create_note(PathBuf::from(dir_for_write).as_path(), &req.id, &req.content)
+    })
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))??;
+
+    reindex_and_embed(&state, notes_dir).await?;
+    Ok((StatusCode::CREATED, Json(doc)))
+}
+
+#[derive(Deserialize)]
+struct UpdateNoteRequest {
+    content: String,
+    #[serde(default)]
+    expected_hash: Option<String>,
+}
+
+async fn update_note_handler(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<UpdateNoteRequest>,
+) -> Result<Json<NoteDocument>, ApiError> {
+    let notes_dir = state
+        .settings
+        .read()
+        .await
+        .notes_dir
+        .clone()
+        .ok_or_else(|| ApiError::bad_request("notes_dir is not configured in settings"))?;
+
+    let dir_for_write = notes_dir.clone();
+    let doc = tokio::task::spawn_blocking(move || {
+        notes::write_note(
+            PathBuf::from(dir_for_write).as_path(),
+            &id,
+            &req.content,
+            req.expected_hash.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))??;
+
+    reindex_and_embed(&state, notes_dir).await?;
+    Ok(Json(doc))
+}
+
+#[derive(Serialize)]
+struct DeleteNoteResponse {
+    deleted: String,
+}
+
+async fn delete_note_handler(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<DeleteNoteResponse>, ApiError> {
+    let notes_dir = state
+        .settings
+        .read()
+        .await
+        .notes_dir
+        .clone()
+        .ok_or_else(|| ApiError::bad_request("notes_dir is not configured in settings"))?;
+
+    let dir_for_del = notes_dir.clone();
+    let id_clone = id.clone();
+    tokio::task::spawn_blocking(move || {
+        notes::delete_note(PathBuf::from(dir_for_del).as_path(), &id_clone)
+    })
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))??;
+
+    reindex_and_embed(&state, notes_dir).await?;
+    Ok(Json(DeleteNoteResponse { deleted: id }))
 }
 
 #[derive(Deserialize)]
@@ -596,6 +706,126 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(health_res.status(), 200);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn create_update_conflict_and_delete_notes_over_http() {
+        let base = temp_dir("note-crud-http");
+        let data_dir = base.join("data");
+        let vault_dir = base.join("vault");
+        std::fs::create_dir_all(&vault_dir).unwrap();
+
+        let url = spawn_test_server(&data_dir).await;
+        let client = reqwest::Client::new();
+
+        client
+            .put(format!("{url}/api/settings"))
+            .json(&serde_json::json!({
+                "notes_dir": vault_dir.to_string_lossy()
+            }))
+            .send()
+            .await
+            .unwrap();
+
+        // Create note -> 201 and immediately searchable
+        let create_res = client
+            .post(format!("{url}/api/notes"))
+            .json(&serde_json::json!({
+                "id": "rust/traits.md",
+                "content": "# Traits\n\n## Coherence\nOrphan rule prevents conflicting impls.\n"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(create_res.status(), 201);
+        let created: serde_json::Value = create_res.json().await.unwrap();
+        let hash1 = created["content_hash"].as_str().unwrap().to_string();
+
+        let search1: serde_json::Value = client
+            .get(format!("{url}/api/search?q=Orphan"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(search1["hits"].as_array().unwrap().len(), 1);
+
+        // Update with valid expected_hash -> 200 and index refreshed
+        let update_res = client
+            .put(format!("{url}/api/notes/rust/traits.md"))
+            .json(&serde_json::json!({
+                "content": "# Traits\n\n## Blanket Impls\nGeneric impls apply to all matching types.\n",
+                "expected_hash": hash1
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(update_res.status(), 200);
+
+        let search_old: serde_json::Value = client
+            .get(format!("{url}/api/search?q=Orphan"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(search_old["hits"].as_array().unwrap().is_empty());
+
+        let search_new: serde_json::Value = client
+            .get(format!("{url}/api/search?q=Blanket"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(search_new["hits"].as_array().unwrap().len(), 1);
+
+        // Stale expected_hash -> 409 Conflict
+        let conflict_res = client
+            .put(format!("{url}/api/notes/rust/traits.md"))
+            .json(&serde_json::json!({
+                "content": "# Stale",
+                "expected_hash": hash1
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(conflict_res.status(), 409);
+
+        // Traversal write -> 400 Bad Request
+        let bad_res = client
+            .post(format!("{url}/api/notes"))
+            .json(&serde_json::json!({
+                "id": "../outside.md",
+                "content": "bad"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_res.status(), 400);
+
+        // Delete -> 200 and removed from search
+        let del_res = client
+            .delete(format!("{url}/api/notes/rust/traits.md"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del_res.status(), 200);
+
+        let search_after_del: serde_json::Value = client
+            .get(format!("{url}/api/search?q=Blanket"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(search_after_del["hits"].as_array().unwrap().is_empty());
 
         let _ = std::fs::remove_dir_all(&base);
     }

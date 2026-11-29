@@ -21,13 +21,16 @@ pub struct NoteDocument {
     pub title: String,
     pub content: String,
     pub headings: Vec<String>,
+    pub content_hash: String,
 }
 
-/// Errors returned when validating or reading notes within the sandbox.
+/// Errors returned when validating, reading, or writing notes within the sandbox.
 #[derive(Debug)]
 pub enum NoteError {
     InvalidPath(String),
     NotFound(String),
+    Conflict(String),
+    AlreadyExists(String),
     Internal(anyhow::Error),
 }
 
@@ -36,6 +39,8 @@ impl fmt::Display for NoteError {
         match self {
             NoteError::InvalidPath(msg) => write!(f, "{msg}"),
             NoteError::NotFound(msg) => write!(f, "{msg}"),
+            NoteError::Conflict(msg) => write!(f, "{msg}"),
+            NoteError::AlreadyExists(msg) => write!(f, "{msg}"),
             NoteError::Internal(err) => write!(f, "{err}"),
         }
     }
@@ -72,8 +77,8 @@ fn is_markdown_file(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
 }
 
-/// Resolve `note_id` strictly inside `root`, rejecting traversal, non-`.md` files, and symlinks.
-pub fn resolve_note_path(root: &Path, note_id: &str) -> Result<PathBuf, NoteError> {
+/// Validate basic syntax of a relative `.md` note ID and return its normal path components.
+fn validate_note_components(note_id: &str) -> Result<(&str, Vec<std::ffi::OsString>), NoteError> {
     let trimmed = note_id.trim();
     if trimmed.is_empty()
         || trimmed.contains('\0')
@@ -85,19 +90,15 @@ pub fn resolve_note_path(root: &Path, note_id: &str) -> Result<PathBuf, NoteErro
         ));
     }
 
-    let canonical_root = validate_notes_dir(root)?;
     let rel = Path::new(trimmed);
-
     if !is_markdown_file(rel) {
         return Err(NoteError::InvalidPath(
             "only .md note files are accessible".to_string(),
         ));
     }
 
-    let mut cur = canonical_root.clone();
-    let mut has_component = false;
+    let mut parts = Vec::new();
     for comp in rel.components() {
-        has_component = true;
         match comp {
             Component::Normal(part) => {
                 if part.to_str().is_some_and(|s| s.starts_with('.')) {
@@ -105,22 +106,7 @@ pub fn resolve_note_path(root: &Path, note_id: &str) -> Result<PathBuf, NoteErro
                         "hidden files and directories are not accessible".to_string(),
                     ));
                 }
-                cur.push(part);
-                match std::fs::symlink_metadata(&cur) {
-                    Ok(meta) => {
-                        if meta.file_type().is_symlink() {
-                            return Err(NoteError::InvalidPath(
-                                "symlinks are rejected inside notes folder".to_string(),
-                            ));
-                        }
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        return Err(NoteError::NotFound(format!("note not found: {trimmed}")));
-                    }
-                    Err(e) => {
-                        return Err(NoteError::Internal(anyhow::Error::new(e)));
-                    }
-                }
+                parts.push(part.to_os_string());
             }
             Component::ParentDir | Component::RootDir | Component::Prefix(_) | Component::CurDir => {
                 return Err(NoteError::InvalidPath(
@@ -130,8 +116,35 @@ pub fn resolve_note_path(root: &Path, note_id: &str) -> Result<PathBuf, NoteErro
         }
     }
 
-    if !has_component {
+    if parts.is_empty() {
         return Err(NoteError::InvalidPath("empty note path".to_string()));
+    }
+    Ok((trimmed, parts))
+}
+
+/// Resolve `note_id` strictly inside `root`, rejecting traversal, non-`.md` files, and symlinks.
+pub fn resolve_note_path(root: &Path, note_id: &str) -> Result<PathBuf, NoteError> {
+    let (trimmed, parts) = validate_note_components(note_id)?;
+    let canonical_root = validate_notes_dir(root)?;
+
+    let mut cur = canonical_root.clone();
+    for part in parts {
+        cur.push(part);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(NoteError::InvalidPath(
+                        "symlinks are rejected inside notes folder".to_string(),
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(NoteError::NotFound(format!("note not found: {trimmed}")));
+            }
+            Err(e) => {
+                return Err(NoteError::Internal(anyhow::Error::new(e)));
+            }
+        }
     }
 
     let canonical_file = std::fs::canonicalize(&cur).map_err(|e| {
@@ -156,6 +169,70 @@ pub fn resolve_note_path(root: &Path, note_id: &str) -> Result<PathBuf, NoteErro
     }
 
     Ok(canonical_file)
+}
+
+/// Resolve a writable `.md` path inside `root`, checking every segment for symlinks and optionally creating missing parent folders.
+pub fn resolve_writable_note_path(
+    root: &Path,
+    note_id: &str,
+    create_parents: bool,
+) -> Result<PathBuf, NoteError> {
+    let (trimmed, mut parts) = validate_note_components(note_id)?;
+    let file_name = parts
+        .pop()
+        .ok_or_else(|| NoteError::InvalidPath("empty note path".to_string()))?;
+    let canonical_root = validate_notes_dir(root)?;
+
+    let mut cur = canonical_root.clone();
+    for dir_part in parts {
+        cur.push(dir_part);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(NoteError::InvalidPath(
+                        "symlinks are rejected inside notes folder".to_string(),
+                    ));
+                }
+                if !meta.is_dir() {
+                    return Err(NoteError::InvalidPath(format!(
+                        "parent path is not a directory: {}",
+                        cur.display()
+                    )));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if create_parents {
+                    std::fs::create_dir(&cur).map_err(|err| NoteError::Internal(err.into()))?;
+                } else {
+                    return Err(NoteError::NotFound(format!("note not found: {trimmed}")));
+                }
+            }
+            Err(e) => return Err(NoteError::Internal(e.into())),
+        }
+    }
+
+    let canonical_parent = std::fs::canonicalize(&cur).map_err(|e| NoteError::Internal(e.into()))?;
+    if !canonical_parent.starts_with(&canonical_root) {
+        return Err(NoteError::InvalidPath(
+            "resolved parent escapes notes folder".to_string(),
+        ));
+    }
+
+    let target = canonical_parent.join(file_name);
+    if let Ok(meta) = std::fs::symlink_metadata(&target) {
+        if meta.file_type().is_symlink() {
+            return Err(NoteError::InvalidPath(
+                "symlinks are rejected inside notes folder".to_string(),
+            ));
+        }
+        if meta.is_dir() {
+            return Err(NoteError::InvalidPath(format!(
+                "note path is a directory: {trimmed}"
+            )));
+        }
+    }
+
+    Ok(target)
 }
 
 /// Compute a deterministic 64-bit FNV-1a hex digest for change detection.
@@ -293,12 +370,71 @@ pub fn read_note(root: &Path, note_id: &str) -> Result<NoteDocument, NoteError> 
         .map_err(NoteError::Internal)?;
     let normalized_id = note_id.trim().to_string();
     let (title, headings) = extract_title_and_headings(&normalized_id, &content);
+    let content_hash = content_hash_hex(content.as_bytes());
     Ok(NoteDocument {
         id: normalized_id,
         title,
         content,
         headings,
+        content_hash,
     })
+}
+
+fn atomic_write_file(target: &Path, content: &str) -> Result<(), NoteError> {
+    let parent = target
+        .parent()
+        .ok_or_else(|| NoteError::InvalidPath("note has no parent directory".to_string()))?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let tmp = parent.join(format!(".marginalia-tmp-{}-{nanos}", std::process::id()));
+    std::fs::write(&tmp, content.as_bytes()).map_err(|e| NoteError::Internal(e.into()))?;
+    if let Err(err) = std::fs::rename(&tmp, target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(NoteError::Internal(err.into()));
+    }
+    Ok(())
+}
+
+/// Create a brand-new `.md` note inside `root`, failing if it already exists.
+pub fn create_note(root: &Path, note_id: &str, content: &str) -> Result<NoteDocument, NoteError> {
+    let target = resolve_writable_note_path(root, note_id, true)?;
+    if std::fs::symlink_metadata(&target).is_ok() {
+        return Err(NoteError::AlreadyExists(format!(
+            "note already exists: {}",
+            note_id.trim()
+        )));
+    }
+    atomic_write_file(&target, content)?;
+    read_note(root, note_id)
+}
+
+/// Atomically overwrite an existing `.md` note inside `root`, checking `expected_hash` when provided.
+pub fn write_note(
+    root: &Path,
+    note_id: &str,
+    content: &str,
+    expected_hash: Option<&str>,
+) -> Result<NoteDocument, NoteError> {
+    let target = resolve_note_path(root, note_id)?;
+    if let Some(expected) = expected_hash {
+        let current_bytes = std::fs::read(&target).map_err(|e| NoteError::Internal(e.into()))?;
+        let current_hash = content_hash_hex(&current_bytes);
+        if current_hash != expected {
+            return Err(NoteError::Conflict(format!(
+                "note '{}' was modified externally on disk",
+                note_id.trim()
+            )));
+        }
+    }
+    atomic_write_file(&target, content)?;
+    read_note(root, note_id)
+}
+
+/// Delete an existing `.md` note inside `root`.
+pub fn delete_note(root: &Path, note_id: &str) -> Result<(), NoteError> {
+    let target = resolve_note_path(root, note_id)?;
+    std::fs::remove_file(&target).map_err(|e| NoteError::Internal(e.into()))
 }
 
 #[cfg(test)]
@@ -371,6 +507,98 @@ mod tests {
             read_note(&root, "escape.md"),
             Err(NoteError::InvalidPath(_))
         ));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn create_write_conflict_and_delete_respect_sandbox() {
+        let base = temp_workspace("write-sandbox");
+        let root = base.join("vault");
+        let outside_dir = base.join("outside_dir");
+        let outside_file = base.join("outside.md");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        std::fs::write(&outside_file, "# Outside\nDo not touch").unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside_file, root.join("sym_file.md")).unwrap();
+            std::os::unix::fs::symlink(&outside_dir, root.join("sym_dir")).unwrap();
+        }
+
+        // Create root & nested note
+        let created = create_note(&root, "nested/new.md", "# New\nFirst line").unwrap();
+        assert_eq!(created.id, "nested/new.md");
+        assert_eq!(created.title, "New");
+        assert!(!created.content_hash.is_empty());
+
+        // Duplicate fails with AlreadyExists
+        assert!(matches!(
+            create_note(&root, "nested/new.md", "# Dup"),
+            Err(NoteError::AlreadyExists(_))
+        ));
+
+        // Update with matching expected_hash succeeds
+        let updated = write_note(
+            &root,
+            "nested/new.md",
+            "# Updated\nSecond line",
+            Some(&created.content_hash),
+        )
+        .unwrap();
+        assert_eq!(updated.title, "Updated");
+        assert_ne!(updated.content_hash, created.content_hash);
+
+        // Stale expected_hash triggers Conflict
+        assert!(matches!(
+            write_note(
+                &root,
+                "nested/new.md",
+                "# Overwrite",
+                Some(&created.content_hash)
+            ),
+            Err(NoteError::Conflict(_))
+        ));
+
+        // Delete removes file
+        delete_note(&root, "nested/new.md").unwrap();
+        assert!(matches!(
+            read_note(&root, "nested/new.md"),
+            Err(NoteError::NotFound(_))
+        ));
+
+        // Traversal / non-md / hidden / symlink writes & deletes are rejected
+        assert!(matches!(
+            create_note(&root, "../escape.md", "bad"),
+            Err(NoteError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            create_note(&root, ".hidden.md", "bad"),
+            Err(NoteError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            create_note(&root, "plain.txt", "bad"),
+            Err(NoteError::InvalidPath(_))
+        ));
+        #[cfg(unix)]
+        {
+            assert!(matches!(
+                write_note(&root, "sym_file.md", "bad", None),
+                Err(NoteError::InvalidPath(_))
+            ));
+            assert!(matches!(
+                delete_note(&root, "sym_file.md"),
+                Err(NoteError::InvalidPath(_))
+            ));
+            assert!(matches!(
+                create_note(&root, "sym_dir/evil.md", "bad"),
+                Err(NoteError::InvalidPath(_))
+            ));
+            assert!(std::fs::read_to_string(&outside_file)
+                .unwrap()
+                .contains("Do not touch"));
+        }
 
         let _ = std::fs::remove_dir_all(&base);
     }

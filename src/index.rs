@@ -94,7 +94,10 @@ impl NoteIndex {
         embeddings: Option<&HashMap<(String, usize), Vec<f32>>>,
     ) -> Result<ReindexReport> {
         let disk_notes = notes::list_notes(notes_dir).map_err(|e| match e {
-            NoteError::InvalidPath(msg) | NoteError::NotFound(msg) => anyhow::anyhow!(msg),
+            NoteError::InvalidPath(msg)
+            | NoteError::NotFound(msg)
+            | NoteError::Conflict(msg)
+            | NoteError::AlreadyExists(msg) => anyhow::anyhow!(msg),
             NoteError::Internal(err) => err,
         })?;
 
@@ -136,7 +139,10 @@ impl NoteIndex {
             }
 
             let doc = notes::read_note(notes_dir, &meta.id).map_err(|e| match e {
-                NoteError::InvalidPath(msg) | NoteError::NotFound(msg) => anyhow::anyhow!(msg),
+                NoteError::InvalidPath(msg)
+                | NoteError::NotFound(msg)
+                | NoteError::Conflict(msg)
+                | NoteError::AlreadyExists(msg) => anyhow::anyhow!(msg),
                 NoteError::Internal(err) => err,
             })?;
             let chunks = chunk_markdown(&doc.id, &doc.content);
