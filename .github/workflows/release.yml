@@ -123,7 +123,89 @@ jobs:
           projectPath: .
           tagName: v__VERSION__
           releaseName: Marginalia v__VERSION__
-          releaseBody: Download the single executable or installer for your OS below.
+          releaseBody: Download the single executable, installer, or Android APK for your platform below.
           releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}
+
+  build-android-release:
+    needs: [bump-version, build-release]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout tagged release commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.bump-version.outputs.tag }}
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK platform, build-tools, and NDK
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358"
+          echo "NDK_HOME=${ANDROID_HOME}/ndk/28.2.13676358" >> "$GITHUB_ENV"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install Rust stable with Android arm64 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cache Rust builds
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: android-release-aarch64
+          workspaces: |
+            . -> target
+            src-tauri -> src-tauri/target
+
+      - name: Setup Gradle caching
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Install frontend dependencies
+        run: npm ci --prefix frontend
+
+      - name: Configure optional Android release keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && [ -n "$ANDROID_KEY_ALIAS" ] && [ -n "$ANDROID_KEY_PASSWORD" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > src-tauri/gen/android/release-keystore.jks
+            cat <<EOF > src-tauri/gen/android/keystore.properties
+          storeFile=release-keystore.jks
+          storePassword=${ANDROID_KEYSTORE_PASSWORD}
+          keyAlias=${ANDROID_KEY_ALIAS}
+          keyPassword=${ANDROID_KEY_PASSWORD}
+          EOF
+          else
+            echo "Release keystore secrets not configured; falling back to debug-signed APK."
+          fi
+
+      - name: Build Android APK
+        run: ./frontend/node_modules/.bin/tauri android build --apk --target aarch64 --ci
+
+      - name: Upload Android APK to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          SRC_APK=$(find src-tauri/gen/android/app/build/outputs/apk/universal/release -name '*.apk' | head -n 1)
+          test -n "$SRC_APK"
+          OUT_APK="Marginalia-${{ needs.bump-version.outputs.tag }}-android-arm64.apk"
+          cp "$SRC_APK" "$OUT_APK"
+          gh release upload "${{ needs.bump-version.outputs.tag }}" "$OUT_APK" --clobber

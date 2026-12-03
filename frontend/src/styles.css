@@ -77,9 +77,13 @@ pre {
 .app-shell {
   min-height: 100vh;
   height: 100vh;
+  min-height: 100dvh;
+  height: 100dvh;
   display: flex;
   flex-direction: column;
   overflow: hidden;
+  padding-left: env(safe-area-inset-left, 0px);
+  padding-right: env(safe-area-inset-right, 0px);
 }
 
 .topbar {
@@ -87,7 +91,7 @@ pre {
   align-items: center;
   justify-content: space-between;
   gap: 16px;
-  padding: 12px 24px;
+  padding: max(12px, env(safe-area-inset-top, 12px)) 24px 12px;
   border-bottom: 1px solid var(--line);
   background: var(--p-bg);
   flex-shrink: 0;
@@ -1008,16 +1012,53 @@ textarea {
 
 @media (max-width: 640px) {
   .topbar {
-    padding: 10px 14px;
+    padding: max(10px, env(safe-area-inset-top, 10px)) 14px 10px;
+    gap: 10px;
     flex-wrap: wrap;
+  }
+
+  .topbar-actions {
+    gap: 8px;
+  }
+
+  .topbar-actions .btn {
+    padding: 0 12px;
+    font-size: 14px;
+    min-height: 40px;
   }
 
   .vault-pill {
     display: none;
   }
 
+  .pane--viewer .pane-header {
+    padding: 10px 14px;
+  }
+
   .viewer-scroll {
-    padding: 16px;
+    padding: 16px 14px max(20px, env(safe-area-inset-bottom, 20px));
+  }
+
+  .pane-scroll {
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior: contain;
+  }
+
+  .chat-composer {
+    padding: 10px 14px max(14px, env(safe-area-inset-bottom, 14px));
+  }
+
+  .modal-backdrop {
+    padding: max(12px, env(safe-area-inset-top, 12px)) 10px max(12px, env(safe-area-inset-bottom, 12px));
+  }
+
+  .modal {
+    max-height: 92dvh;
+    padding: 18px 16px;
+  }
+
+  .input-action-row {
+    flex-wrap: wrap;
   }
 }
 
