@@ -22,7 +22,14 @@ import {
 } from './api';
 import { MarkdownView, headingSlug } from './MarkdownView';
 import { SettingsModal } from './SettingsModal';
-import { isDesktopApp, pickNativeFolder } from './desktop';
+import {
+  AppPlatform,
+  getAppPlatform,
+  getDefaultNotesDir,
+  importMarkdownFiles,
+  isDesktopApp,
+  pickNativeFolder,
+} from './desktop';
 import { isLocalOllamaUrl } from './presets';
 
 interface ToolTraceItem {
@@ -68,6 +75,9 @@ export function App() {
   const [searchHits, setSearchHits] = useState<SearchHit[] | null>(null);
   const [searching, setSearching] = useState(false);
 
+  const [platform, setPlatform] = useState<AppPlatform>(isDesktopApp() ? 'desktop' : 'web');
+  const [importingNotes, setImportingNotes] = useState(false);
+
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [reindexing, setReindexing] = useState(false);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
@@ -80,9 +90,14 @@ export function App() {
   const editorRef = useRef<HTMLTextAreaElement | null>(null);
 
   const isDirty = activeNote !== null && draftContent !== activeNote.content;
+  const isMobileNative = platform === 'android' || platform === 'ios';
   const aiReady = Boolean(
     settings?.chat.has_api_key || isLocalOllamaUrl(settings?.chat.base_url),
   );
+
+  useEffect(() => {
+    getAppPlatform().then(setPlatform).catch(() => {});
+  }, []);
 
   useEffect(() => {
     if (!statusNotice) return;
@@ -267,12 +282,65 @@ export function App() {
       setSettingsOpen(true);
       return;
     }
+    if (isMobileNative) {
+      const defaultDir = await getDefaultNotesDir();
+      if (!defaultDir) {
+        setSettingsOpen(true);
+        return;
+      }
+      try {
+        await handleSaveSettings({ notes_dir: defaultDir });
+      } catch (err) {
+        setStatusNotice(err instanceof Error ? err.message : 'Could not initialize notes folder');
+      }
+      return;
+    }
     const picked = await pickNativeFolder();
     if (!picked) return;
     try {
       await handleSaveSettings({ notes_dir: picked });
     } catch (err) {
       setStatusNotice(err instanceof Error ? err.message : 'Could not open folder');
+    }
+  };
+
+  const refreshAfterImport = useCallback(async () => {
+    const list = await listNotes();
+    setConfigured(list.configured);
+    setNotes(list.notes);
+    if (list.notes.length > 0 && !activeNote) {
+      const doc = await readNote(list.notes[0].id);
+      setActiveNote(doc);
+      setDraftContent(doc.content);
+    }
+  }, [activeNote]);
+
+  const handleImportNotes = async () => {
+    if (importingNotes) return;
+    setImportingNotes(true);
+    try {
+      const res = await importMarkdownFiles();
+      if (!res) return;
+      if (res.imported.length > 0) {
+        await refreshAfterImport();
+        const firstImported = res.imported[0];
+        const doc = await readNote(firstImported);
+        setActiveNote(doc);
+        setDraftContent(doc.content);
+        setConflictError(null);
+        setConfirmDelete(false);
+        setTargetHeading(null);
+        setViewMode('read');
+        setStatusNotice(
+          `Imported ${res.imported.length} note${res.imported.length === 1 ? '' : 's'}.`,
+        );
+      } else if (res.skipped > 0) {
+        setStatusNotice('No readable Markdown files were imported.');
+      }
+    } catch (err) {
+      setStatusNotice(err instanceof Error ? err.message : 'Failed to import notes');
+    } finally {
+      setImportingNotes(false);
     }
   };
 
@@ -478,16 +546,28 @@ export function App() {
           <div className="pane-header">
             <h2 id="sidebar-heading">Notes</h2>
             {configured && (
-              <button
-                type="button"
-                className="btn btn--secondary btn--compact"
-                onClick={() => {
-                  setCreatingNote((v) => !v);
-                  setNewNotePath('');
-                }}
-              >
-                {creatingNote ? 'Cancel' : 'New note'}
-              </button>
+              <div className="viewer-controls">
+                {isMobileNative && (
+                  <button
+                    type="button"
+                    className="btn btn--secondary btn--compact"
+                    onClick={() => void handleImportNotes()}
+                    disabled={importingNotes}
+                  >
+                    {importingNotes ? 'Importing…' : 'Import .md'}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn btn--secondary btn--compact"
+                  onClick={() => {
+                    setCreatingNote((v) => !v);
+                    setNewNotePath('');
+                  }}
+                >
+                  {creatingNote ? 'Cancel' : 'New note'}
+                </button>
+              </div>
             )}
           </div>
 
@@ -991,6 +1071,7 @@ export function App() {
         settings={settings}
         onClose={() => setSettingsOpen(false)}
         onSave={handleSaveSettings}
+        onNotesImported={refreshAfterImport}
       />
     </div>
   );

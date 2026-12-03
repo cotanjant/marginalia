@@ -116,6 +116,27 @@ pub trait EmbeddingClient: Send + Sync {
     ) -> BoxFuture<'a, Result<Vec<Vec<f32>>>>;
 }
 
+/// Build an outbound HTTP client with bundled WebPKI root CAs on Android.
+///
+/// On Android, `reqwest` 0.13's default `rustls-platform-verifier` requires
+/// JNI initialization and rejects some CRL-only certificates; passing Mozilla's
+/// compiled-in roots via `tls_certs_only` avoids both issues cleanly.
+fn build_http_client(timeout: Duration) -> reqwest::Client {
+    let builder = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(timeout);
+
+    #[cfg(target_os = "android")]
+    let builder = {
+        let certs = webpki_root_certs::TLS_SERVER_ROOT_CERTS
+            .iter()
+            .filter_map(|der| reqwest::Certificate::from_der(der.as_ref()).ok());
+        builder.tls_certs_only(certs)
+    };
+
+    builder.build().unwrap_or_else(|_| reqwest::Client::new())
+}
+
 /// `reqwest`-backed LLM client supporting OpenAI-compatible and Anthropic streaming APIs.
 #[derive(Clone)]
 pub struct ReqwestLlmClient {
@@ -130,12 +151,9 @@ impl Default for ReqwestLlmClient {
 
 impl ReqwestLlmClient {
     pub fn new() -> Self {
-        let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(180))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
-        Self { http }
+        Self {
+            http: build_http_client(Duration::from_secs(180)),
+        }
     }
 }
 
@@ -181,12 +199,9 @@ impl Default for ReqwestEmbeddingClient {
 
 impl ReqwestEmbeddingClient {
     pub fn new() -> Self {
-        let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(60))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
-        Self { http }
+        Self {
+            http: build_http_client(Duration::from_secs(60)),
+        }
     }
 }
 

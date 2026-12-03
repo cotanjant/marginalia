@@ -7,7 +7,14 @@ import {
   TestConnectionResult,
   testConnection,
 } from './api';
-import { isDesktopApp, pickNativeFolder } from './desktop';
+import {
+  AppPlatform,
+  getAppPlatform,
+  getDefaultNotesDir,
+  importMarkdownFiles,
+  isDesktopApp,
+  pickNativeFolder,
+} from './desktop';
 import {
   CHAT_PRESETS,
   ChatPresetId,
@@ -22,6 +29,7 @@ interface SettingsModalProps {
   settings: PublicSettings | null;
   onClose: () => void;
   onSave: (update: SettingsUpdate) => Promise<void>;
+  onNotesImported?: () => Promise<void>;
 }
 
 const CUSTOM_MODEL_OPTION = '__custom__';
@@ -31,9 +39,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   settings,
   onClose,
   onSave,
+  onNotesImported,
 }) => {
-  const desktop = isDesktopApp();
+  const nativeApp = isDesktopApp();
+  const [platform, setPlatform] = useState<AppPlatform>(nativeApp ? 'desktop' : 'web');
   const [notesDir, setNotesDir] = useState('');
+  const [importing, setImporting] = useState(false);
+  const [importNotice, setImportNotice] = useState<string | null>(null);
 
   const [chatPreset, setChatPreset] = useState<ChatPresetId>('openai');
   const [chatProvider, setChatProvider] = useState<ChatProviderKind>('openai_compatible');
@@ -59,8 +71,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
+    getAppPlatform().then(setPlatform).catch(() => {});
+  }, []);
+
+  useEffect(() => {
     if (!open || !settings) return;
     setNotesDir(settings.notes_dir ?? '');
+    setImportNotice(null);
 
     const cId = detectChatPreset(settings.chat);
     const cPreset = CHAT_PRESETS.find((p) => p.id === cId)!;
@@ -98,6 +115,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   if (!open) return null;
 
+  const isMobileNative = platform === 'android' || platform === 'ios';
   const activeChatPreset = CHAT_PRESETS.find((p) => p.id === chatPreset)!;
   const activeEmbPreset = EMBEDDING_PRESETS.find((p) => p.id === embPreset)!;
 
@@ -126,6 +144,33 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const handleBrowseFolder = async () => {
     const picked = await pickNativeFolder();
     if (picked) setNotesDir(picked);
+  };
+
+  const handleUseDefaultFolder = async () => {
+    const dir = await getDefaultNotesDir();
+    if (dir) setNotesDir(dir);
+  };
+
+  const handleImportFiles = async () => {
+    setImporting(true);
+    setImportNotice(null);
+    setError(null);
+    try {
+      const res = await importMarkdownFiles();
+      if (!res) return;
+      if (res.imported.length > 0) {
+        setImportNotice(
+          `Imported ${res.imported.length} markdown note${res.imported.length === 1 ? '' : 's'}.`,
+        );
+        if (onNotesImported) await onNotesImported();
+      } else if (res.skipped > 0) {
+        setImportNotice('No readable Markdown files were imported.');
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to import notes');
+    } finally {
+      setImporting(false);
+    }
   };
 
   const handleTestChat = async () => {
@@ -196,8 +241,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
         <form onSubmit={handleSubmit} className="settings-form">
           <p className="muted-note">
-            Your notes stay in plain Markdown files on your computer. API keys are saved only in
-            your local settings file and never shared.
+            Your notes stay in plain Markdown files on your device. API keys are saved only in your
+            local settings file and never shared.
           </p>
 
           <fieldset className="settings-group">
@@ -210,10 +255,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   type="text"
                   value={notesDir}
                   onChange={(e) => setNotesDir(e.target.value)}
-                  placeholder="/home/user/notes"
+                  placeholder={isMobileNative ? 'App local notes folder' : '/home/user/notes'}
                   autoComplete="off"
                 />
-                {desktop && (
+                {nativeApp && !isMobileNative && (
                   <button
                     type="button"
                     className="btn btn--secondary"
@@ -222,7 +267,39 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     Browse folder…
                   </button>
                 )}
+                {isMobileNative && (
+                  <button
+                    type="button"
+                    className="btn btn--secondary"
+                    onClick={() => void handleUseDefaultFolder()}
+                  >
+                    Use app folder
+                  </button>
+                )}
               </div>
+              {isMobileNative && (
+                <div className="test-row">
+                  <button
+                    type="button"
+                    className="btn btn--secondary btn--compact"
+                    onClick={() => void handleImportFiles()}
+                    disabled={importing}
+                  >
+                    {importing ? 'Importing…' : 'Import .md files…'}
+                  </button>
+                  {importNotice && (
+                    <span className="test-ok" role="status">
+                      {importNotice}
+                    </span>
+                  )}
+                </div>
+              )}
+              {isMobileNative && (
+                <span className="field-hint">
+                  Android keeps your notes as plain .md files inside the app folder. Use Import to
+                  copy existing Markdown files from device storage.
+                </span>
+              )}
             </div>
           </fieldset>
 
